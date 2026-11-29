@@ -515,6 +515,20 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 - 失败：主执行方失败且没设备用方 → `502`，错误写明哪家、什么原因、没设备用方、未自动换家，并指向「设置 → AI 接入」；设了备用方只转交一次，两家都失败 → `502`，不重试。
 - 调用日志 `<数据目录>/logs/ai-calls.jsonl`：每次调用一行 `{ at, feature, planned, access, attempts: [{ executor, ok, reason?, model?, ms }], ok, executor, model?, handoff? }`，不记内容。
 
+## 项目状态中心 · 数据形状（2026-11-30，#104，门 A1）
+
+「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*`（#105）和 MCP 工具 `pm_*`（#106）另节补。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
+
+- **对象**：project、phase、milestone、workstream、requirement（需求树，`parent_id`）、task（与需求 / 里程碑 / 指标经 `pm_task_links` 多对多）、metric（`pm_metric_versions` 版本、`pm_metric_checks` 对账）、deliverable（只建表）、decision、risk。ID 一律 `pm-<前缀>-<12 位十六进制>`，不和旧项目 ID 混用。每个可改的行带 `version`，每次确认 +1。
+- **谁能改**（`pm-model.mjs` 的 `who`）：`agent` 智能体可提交（待确认）；`owner` 只能常浩定，智能体只能交 `op=suggest`；`system` 只由服务端写。外部权威字段（登记在 `pm_external_fields`，如侧边栏的开发状态、上线日期）不接受任何人提交新值，只接受附证据。不在白名单的提交回 422，`code=PM_NOT_ALLOWED`，`errors` 逐项列原因。
+- **提交项**：`{ op: create | update | evidence | suggest, type, id?, field?, baseVersion?, value? | values?, evidence?: [{ id } | { sourceSystem, locator, url?, occurredAt?, excerpt?, tier? }], reason? }`。整个提交带 `idempotencyKey`：同 key 同内容（同提交方）返回同一个提交，否则 409 `PM_IDEMPOTENCY_CONFLICT`。
+- **确认**：逐项一个事务；`baseVersion` 不等于当前版本的标 `stale`，不覆盖；某一项违反规则只回滚这一项、标 `failed` 带原因。提交项状态：`pending / confirmed / stale / failed / rejected`；没有待确认项后整个提交为 `decided`。
+- **转换规则**（§6.2）：验收改「已验收」、对账结论定论必须至少挂一条证据；开发状态、上线日期、交付确认、验收只写在叶子需求上，父级只显示汇总（`rollup.label`：未拆分 / 不纳入范围 / 已上线 / 部分上线 / 推进中 / 未开始，`counts`、`paused`）；同一项目最多一个进行中的阶段；里程碑改计划日期要写原因（事件类型「改期」）；项目「已结束」要求最后阶段里程碑都已验收或写理由；指标「已定稿」后改口径字段自动新开 `pm_metric_versions` 一版。
+- **事件**：`pm_events` 只追加，触发器禁止改删；记错的追加一条「更正」（`corrects_event_id`），读出时原事件带 `corrected: true`。`occurred_at` 是事情发生的时间，`recorded_at` 是写入时间。
+- **证据**：`pm_evidence`（来源系统七选一、定位 JSON、链接、摘录不超过 300 字、档位 已确认 / 待验证 / 未知），经 `pm_evidence_links` 挂到对象字段或事件。「已确认」没有任何证据时按「待验证」显示。
+- **外部权威字段**（§3）：三份数据——外部原始值、冲突状态（无 / 冲突中 / 待核实）、常浩裁定——外加上次同步、外部值上次变化、上次人工核实三个时间。同步到新值时：与裁定值或冲突证据所指的值一致则自动解除；仍不一致保持「冲突中」、裁定继续有效；出现新取值转「待核实」。冲突中对外不返回单一 `value`，只给 `{ external, conflict, ruling }`。
+- **智能体项目授权**：`pm_agent_scope`（agent × 项目 × 读 / 提交 / 读摘录），没有行就是没有授权。
+
 ## 需求接口下线（2026-11-20 #84，2026-11-21 #88）
 
 「主线需求」页面 2026-10 已去掉，没有调用方的两组接口下线，请求会走 v3 兜底回 `501`：

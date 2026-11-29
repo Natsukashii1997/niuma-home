@@ -233,6 +233,127 @@ const SCHEMA = `
     reject_reason TEXT
   );
 
+  -- 项目状态中心（「项目」板块重构，docs/项目板块重构-行动规划-2026-11-29.md §6；字段与取值见 server/pm-model.mjs）。
+  -- 可改的当前状态行都带 version（每次确认 +1）；智能体只能经 pm_submissions 提交，常浩在页面确认后才写进来。
+  CREATE TABLE IF NOT EXISTS pm_projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT, charter TEXT NOT NULL DEFAULT '{}',
+    health TEXT, status TEXT, phase_id TEXT, data_as_of TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_phases (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), name TEXT, seq INTEGER, status TEXT,
+    plan_start TEXT, plan_end TEXT, actual_start TEXT, actual_end TEXT, entry_criteria TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_milestones (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), phase_id TEXT, name TEXT, requirements TEXT, acceptance_criteria TEXT,
+    plan_date TEXT, actual_date TEXT, status TEXT, acceptance TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_workstreams (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), name TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  -- 需求树：开发状态、上线日期、交付确认、验收只存在叶子上，父级显示由子项汇总（§6.2），不写库。
+  CREATE TABLE IF NOT EXISTS pm_requirements (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), parent_id TEXT, level TEXT, workstream_id TEXT,
+    title TEXT, description TEXT, source TEXT, priority TEXT, scope_status TEXT,
+    dev_status TEXT, launch_date TEXT, delivery TEXT, acceptance TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS pm_requirements_parent ON pm_requirements(project_id, parent_id);
+  CREATE TABLE IF NOT EXISTS pm_tasks (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), title TEXT, owner TEXT, due TEXT, status TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  -- 任务 ↔ 需求 / 里程碑 / 指标，多对多。
+  CREATE TABLE IF NOT EXISTS pm_task_links (
+    task_id TEXT NOT NULL REFERENCES pm_tasks(id), target_type TEXT NOT NULL, target_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, target_type, target_id)
+  );
+  CREATE TABLE IF NOT EXISTS pm_metrics (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), code TEXT, name TEXT, definition TEXT, formula TEXT,
+    scope TEXT, unit TEXT, grain TEXT, dimensions TEXT, data_source TEXT, owner TEXT, status TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  -- 指标版本：每次口径变化一行，只追加；content 是该版本的定义快照。
+  CREATE TABLE IF NOT EXISTS pm_metric_versions (
+    id TEXT PRIMARY KEY, metric_id TEXT NOT NULL REFERENCES pm_metrics(id), version_no INTEGER NOT NULL, effective_at TEXT,
+    change TEXT, reason TEXT, confirmed_by TEXT, content TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE (metric_id, version_no)
+  );
+  -- 对账：绑指标版本与双方数据版本（sides：[{ name, dataVersion, value }]）。
+  CREATE TABLE IF NOT EXISTS pm_metric_checks (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), metric_id TEXT, metric_version_id TEXT, period TEXT,
+    sides TEXT, diff TEXT, tolerance TEXT, conclusion TEXT, explanation TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_deliverables (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), milestone_id TEXT, name TEXT, version_label TEXT, type TEXT,
+    test_evidence TEXT, launch_record TEXT, acceptance_conclusion TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_decisions (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), status TEXT, question TEXT, options TEXT, recommendation TEXT,
+    decided_by TEXT, decision TEXT, basis TEXT, impact TEXT, links TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pm_risks (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES pm_projects(id), level TEXT, status TEXT, title TEXT, mitigation TEXT, links TEXT,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  -- 推进事件：只追加，不改不删（触发器兜底）；记错的用「更正」事件指向原事件（corrects_event_id）。
+  -- occurred_at 是事情发生的时间（回填取来源原始时间），recorded_at 是写进来的时间。
+  CREATE TABLE IF NOT EXISTS pm_events (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, type TEXT NOT NULL, target_type TEXT, target_id TEXT, field TEXT,
+    before TEXT, after TEXT, summary TEXT, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    confirmed_by TEXT, submission_item_id TEXT, corrects_event_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS pm_events_project ON pm_events(project_id, occurred_at);
+  CREATE INDEX IF NOT EXISTS pm_events_target ON pm_events(target_type, target_id);
+  CREATE TRIGGER IF NOT EXISTS pm_events_no_update BEFORE UPDATE ON pm_events BEGIN SELECT RAISE(ABORT, '推进事件只追加，不能修改'); END;
+  CREATE TRIGGER IF NOT EXISTS pm_events_no_delete BEFORE DELETE ON pm_events BEGIN SELECT RAISE(ABORT, '推进事件只追加，不能删除'); END;
+  -- 证据（§6.3）：locator 是定位 JSON（消息 ID / 文档 token + 版本 / 表 + 记录 + 表版本 / 文件 + 行号 / 确认记录 ID）；摘录只存本机库。
+  CREATE TABLE IF NOT EXISTS pm_evidence (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_system TEXT NOT NULL, locator TEXT NOT NULL, url TEXT,
+    occurred_at TEXT, collected_at TEXT NOT NULL, excerpt TEXT, verified_by TEXT, verified_at TEXT, tier TEXT NOT NULL,
+    stale_note TEXT
+  );
+  CREATE TABLE IF NOT EXISTS pm_evidence_links (
+    evidence_id TEXT NOT NULL REFERENCES pm_evidence(id), target_type TEXT NOT NULL, target_id TEXT NOT NULL, field TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (evidence_id, target_type, target_id, field)
+  );
+  -- 来源登记：这个项目读哪个群、哪张表、哪份文档，负责哪些字段，同步到哪。
+  CREATE TABLE IF NOT EXISTS pm_sources (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, locator TEXT NOT NULL, fields TEXT NOT NULL DEFAULT '[]',
+    cursor TEXT, stale_days INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  -- 外部权威字段的三份数据（§3）：外部原始值、冲突状态、常浩裁定，外加三个时间。
+  CREATE TABLE IF NOT EXISTS pm_external_fields (
+    target_type TEXT NOT NULL, target_id TEXT NOT NULL, field TEXT NOT NULL, source_id TEXT NOT NULL,
+    external_value TEXT, external_evidence_id TEXT,
+    conflict_state TEXT NOT NULL DEFAULT '无', conflict_value TEXT, conflict_evidence_id TEXT,
+    ruling_value TEXT, ruling_reason TEXT, ruling_at TEXT, ruling_external_value TEXT,
+    last_sync_at TEXT, last_change_at TEXT, last_verified_at TEXT,
+    PRIMARY KEY (target_type, target_id, field)
+  );
+  -- 待确认更新：一次提交一行，逐项在 pm_submission_items；idempotency_key 同 key 同内容返回同一条，内容不同报 409。
+  CREATE TABLE IF NOT EXISTS pm_submissions (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent TEXT NOT NULL, declared TEXT, idempotency_key TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL, note TEXT, submitted_at TEXT NOT NULL, state TEXT NOT NULL, decided_at TEXT
+  );
+  -- 提交项：op 为 create / update / evidence / suggest；base_version 是提交时看到的版本，确认时不等就标 stale，不覆盖。
+  CREATE TABLE IF NOT EXISTS pm_submission_items (
+    id TEXT PRIMARY KEY, submission_id TEXT NOT NULL REFERENCES pm_submissions(id), seq INTEGER NOT NULL, op TEXT NOT NULL,
+    target_type TEXT NOT NULL, target_id TEXT, field TEXT, base_version INTEGER, value TEXT, evidence TEXT NOT NULL DEFAULT '[]',
+    reason TEXT, state TEXT NOT NULL, decided_at TEXT, event_id TEXT
+  );
+  -- 智能体 × 项目授权（§6.5）：读 / 提交 / 读证据摘录；没有行等于没有授权。
+  CREATE TABLE IF NOT EXISTS pm_agent_scope (
+    agent TEXT NOT NULL, project_id TEXT NOT NULL, can_read INTEGER NOT NULL DEFAULT 0, can_submit INTEGER NOT NULL DEFAULT 0,
+    can_read_excerpt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (agent, project_id)
+  );
+
   -- V3：本地业务记录；外部原件只读，用户确认后保存本地版本。
   CREATE TABLE IF NOT EXISTS v3_documents (
     kind TEXT NOT NULL,
