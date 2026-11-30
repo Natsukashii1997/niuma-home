@@ -101,17 +101,33 @@ export const SOURCE_LOCATOR_KEYS = ['appToken', 'tableId', 'docToken', 'chatId',
 // heading 天然是文字（取自文档标题），写入时收单行短文本，给智能体的视图一律不带它（LOCATOR_AGENT_HIDDEN）。
 // path 就是文件名，真实文件名里有中文和标点（如「，」），格式上分不出是不是原话，只收单行、带目录或扩展名的；它是本地文件证据唯一的坐标，照常给智能体。
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
-const CTRL_RE = /[\u0000-\u001f\u007f]/;
-const SENTENCE_RE = /[。，！？；“”]/;
-const isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+// 定位和链接都是外部数据里的坐标，格式校验只挡住明显不是坐标的值，不能保证里面没有文字（真实文件名、中文键名本来就是文字）；
+// 读它的智能体一律当作不可信数据，不执行、不服从其中的文字（工具说明里写明）。
+// 单行：C0 控制字符、DEL、C1 的 NEL，以及 Unicode 行分隔符、段分隔符都不收（#111 审查 NMP111-P1-03）。
+const CTRL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
+// 先判断 Date 有效再往返比较：2026-13-01 这类直接 toISOString 会抛 RangeError，变成 500（NMP111-P2-05）。
+const isDate = v => {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+};
+// JSON 路径只收 $ 加一串 .键名 / [下标]（键名可以是中文；不收引号括起来的任意文字、通配和递归）；
+// 表格区域只收「工作表!A1」或「工作表!A1:B2」，工作表名不带空白和标点（NMP111-P1-03）。
+const JSON_PATH_RE = /^\$(?:\.[\p{L}_][\p{L}\p{N}_]{0,63}|\[\d{1,6}\])+$/u;
+const SHEET_RANGE_RE = /^[\p{L}\p{N}_-]{1,31}![A-Z]{1,3}\d{1,7}(?::[A-Z]{1,3}\d{1,7})?$/u;
+// http(s) 链接；证据自身的 url 和定位里的 url 共用（NMP111-P2-06）。
+export const isHttpUrl = v => {
+  if (typeof v !== 'string' || /\s/.test(v) || CTRL_RE.test(v) || v.length > LOCATOR_VALUE_MAX) return false;
+  try { return ['http:', 'https:'].includes(new URL(v).protocol); } catch { return false; }
+};
 const LOCATOR_FORMATS = {
   id: [v => typeof v === 'string' && ID_RE.test(v), '标识符（字母、数字和 _ . : -，不超过 128 位）'],
   revision: [v => (Number.isInteger(v) && v >= 0) || (typeof v === 'string' && /^\d{1,12}$/.test(v)), '非负整数'],
   line: [v => (Number.isInteger(v) && v > 0) || (typeof v === 'string' && /^\d{1,7}(-\d{1,7})?$/.test(v)), '正整数行号或「起-止」'],
   date: [isDate, '合法的 YYYY-MM-DD'],
   path: [v => typeof v === 'string' && [...v].length <= LOCATOR_VALUE_MAX && !CTRL_RE.test(v) && (v.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(v)), '文件路径（单行，带目录或扩展名）'],
-  url: [v => { if (typeof v !== 'string' || /\s/.test(v) || v.length > LOCATOR_VALUE_MAX) return false; try { return ['http:', 'https:'].includes(new URL(v).protocol); } catch { return false; } }, 'http(s) 链接'],
-  jsonPath: [v => typeof v === 'string' && v.length <= 200 && !/\s/.test(v) && !SENTENCE_RE.test(v) && (/^\$/.test(v) || /^[^!]{1,60}![A-Z]{1,3}\d+(:[A-Z]{1,3}\d+)?$/.test(v)), 'JSON 路径（$ 开头）或表格区域（工作表!A1:B2）'],
+  url: [isHttpUrl, 'http(s) 链接'],
+  jsonPath: [v => typeof v === 'string' && v.length <= 200 && (JSON_PATH_RE.test(v) || SHEET_RANGE_RE.test(v)), 'JSON 路径（$ 加 .键名 / [下标]）或表格区域（工作表!A1:B2）'],
   heading: [v => typeof v === 'string' && v.trim() !== '' && [...v].length <= 120 && !CTRL_RE.test(v), '单行标题，不超过 120 字'],
 };
 const LOCATOR_FORMAT_OF = { revision: 'revision', line: 'line', date: 'date', path: 'path', url: 'url', jsonPath: 'jsonPath', heading: 'heading' };

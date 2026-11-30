@@ -4,7 +4,7 @@
 // 常浩在页面上直接改的内容也先生成一份提交（origin=page，submitOwner）当预览，再走同一个 confirm（#105）。
 import { createHash, randomBytes } from 'node:crypto';
 import { failure } from './http.mjs';
-import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, SOURCE_LOCATOR_KEYS, LOCATOR_AGENT_HIDDEN, locatorKeys, locatorValueError, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
+import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, SOURCE_LOCATOR_KEYS, LOCATOR_AGENT_HIDDEN, locatorKeys, locatorValueError, isHttpUrl, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = (status, message, extra) => Object.assign(failure(status, message), extra);
@@ -42,6 +42,8 @@ export function evidenceError(ev, { agent = false, owner = false } = {}) {
   if (agent && tier !== '待验证') return tier === '已确认' ? '「已确认」档位只由常浩在页面确认产生，智能体交的证据一律「待验证」' : '智能体交的证据一律「待验证」，不能自选档位';
   if (tier === '已确认' && !owner && (!filled(ev.verifiedBy) || !filled(ev.verifiedAt))) return '「已确认」证据要写核实人和核实时间';
   if (ev.excerpt && [...ev.excerpt].length > 300) return '摘录不超过 300 字';
+  // 证据自身的链接和定位里的 url 一样只收 http(s)（#111 审查 NMP111-P2-06）。
+  if (ev.url != null && !isHttpUrl(ev.url)) return '证据链接要是 http(s) 链接（不含空白，不超过 300 字）';
   return null;
 }
 
@@ -681,7 +683,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // 定位按来源的白名单再滤一遍（写入时已拦，读出时不只靠写入时的校验）。
   // 只留白名单里、格式合格的键，天然是文字的 heading 不给（#111 审查 NMP111-P1-03）。
   const cleanLocator = (source, loc, keys = locatorKeys(source)) => Object.fromEntries(Object.entries(loc || {}).filter(([k, v]) => keys.includes(k) && !LOCATOR_AGENT_HIDDEN.includes(k) && !locatorValueError(k, v)));
-  const evidenceRef = e => e && { id: e.id, sourceSystem: e.source_system, locator: cleanLocator(e.source_system, parse(e.locator)), url: e.url, tier: e.tier, occurredAt: e.occurred_at };
+  const evidenceRef = e => e && { id: e.id, sourceSystem: e.source_system, locator: cleanLocator(e.source_system, parse(e.locator)), url: isHttpUrl(e.url) ? e.url : null, tier: e.tier, occurredAt: e.occurred_at };
   const evidenceById = id => (id ? evidenceRef(db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(id)) : null);
   const eventEvidence = eventId => db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type='event' AND l.target_id=? AND l.field=''").all(eventId).map(evidenceRef);
   // 一个对象给智能体的样子：除 project_id、时间戳外的列原样给；登记了外部来源的字段换成 fieldView（冲突中不给单一值）；
