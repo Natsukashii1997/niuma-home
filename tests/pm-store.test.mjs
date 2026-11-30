@@ -152,7 +152,7 @@ test('确认：版本对上才写，写一次 version+1 并记事件；版本过
   const task = store.createDirect('task', projectId, { title: '两轮访谈验收', status: '待办' });
   const s1 = submitOne(store, projectId, { op: 'update', type: 'task', id: task, field: 'status', value: '进行中', baseVersion: 1 });
   const s2 = submitOne(store, projectId, { op: 'update', type: 'task', id: task, field: 'status', value: '已完成', baseVersion: 1 });
-  const s3 = submitOne(store, projectId, { op: 'evidence', type: 'task', id: task, field: 'status', baseVersion: 1, evidence: [ev()] });
+  const s3 = submitOne(store, projectId, { op: 'evidence', type: 'task', id: task, field: 'status', value: '待办', baseVersion: 1, evidence: [ev()] });
   assert.throws(() => store.confirm(s1.id, {}), /确认人/);
   const r1 = store.confirm(s1.id, { by: '常浩' });
   assert.equal(r1.results[0].state, 'confirmed');
@@ -178,18 +178,18 @@ test('确认：版本对上才写，写一次 version+1 并记事件；版本过
 
 test('确认一项是一个事务：中途失败整体回滚，不留半条；失败状态单独落库；其他项照常', t => {
   const { db, store, projectId } = setup(t);
-  const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '录单' });
+  const leaf = store.createDirect('requirement', projectId, { level: '模块', title: '今日待办' });
   const task = store.createDirect('task', projectId, { title: 't', status: '待办' });
   const before = { evidence: db.prepare('SELECT COUNT(*) n FROM pm_evidence').get().n, events: db.prepare('SELECT COUNT(*) n FROM pm_events').get().n };
   const s = store.submit({ agent: 'agumon', projectId, idempotencyKey: 'tx', items: [
-    // 第一条证据合法、第二条引用了不存在的证据：第一条已插入后才失败
-    { op: 'suggest', type: 'requirement', id: leaf, field: 'acceptance', value: '已验收', baseVersion: 1, evidence: [ev(1), { id: 'pm-evd-nope' }] },
+    // 两条证据先写进去，随后改字段时违反规则（模块不能写叶子字段）：整项回滚
+    { op: 'update', type: 'requirement', id: leaf, field: 'dev_status', value: '开发中', baseVersion: 1, evidence: [ev(1), ev(2)] },
     { op: 'update', type: 'task', id: task, field: 'status', value: '已完成', baseVersion: 1 },
   ] });
   const r = store.confirm(s.id, { by: '常浩' });
   assert.deepEqual(r.results.map(x => x.state), ['failed', 'confirmed']);
-  assert.match(r.results[0].error, /没有这条证据/);
-  assert.equal(store.get('requirement', leaf).acceptance, null);
+  assert.match(r.results[0].error, /模块即使没有子项/);
+  assert.equal(store.get('requirement', leaf).dev_status, null);
   assert.equal(store.get('requirement', leaf).version, 1);
   assert.equal(store.submission(s.id).items[0].state, 'failed');
   assert.equal(db.prepare('SELECT COUNT(*) n FROM pm_evidence').get().n, before.evidence, '失败项的证据一并回滚');
@@ -236,7 +236,7 @@ test('外部权威字段：冲突中不给单一当前值；与裁定或冲突�
   assert.ok(view.externalEvidenceId, '外部原始值带证据');
   assert.ok(view.lastSyncAt, '同步时间记在来源上');
   // 群里开发回复已上线 → 冲突
-  store.confirm(submitOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'dev_status', value: '已上线', baseVersion: 1, evidence: [ev()] }).id, { by: '常浩' });
+  store.confirm(submitOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'dev_status', value: '已上线', baseVersion: store.get('requirement', leaf).version, evidence: [ev()] }).id, { by: '常浩' });
   view = store.fieldView('requirement', leaf, 'dev_status');
   assert.equal(view.conflict.state, '冲突中');
   assert.equal('value' in view, false, '冲突中不返回单一当前值');
@@ -300,7 +300,7 @@ test('证据只支撑它对应的那个值：值变了旧证据不再挂在字�
   assert.equal(eventLinks(c.eventId).length, 1);
   // 附证据：支撑当前值的挂字段 + 事件；证明另一个值的只挂事件
   const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '录单', acceptance: '待验收' });
-  const e1 = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'acceptance', baseVersion: 1, evidence: [ev(1)] });
+  const e1 = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'acceptance', value: '待验收', baseVersion: 1, evidence: [ev(1)] });
   assert.equal(eventLinks(e1.eventId).length, 1);
   assert.equal(store.assurance('requirement', leaf, 'acceptance'), '待验证');
   const e2 = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'acceptance', value: '返修', baseVersion: 1, evidence: [ev(2)] });
@@ -352,5 +352,39 @@ test('外部来源登记：来源要同项目且负责这个字段；需求上�
   assert.throws(() => store.createDirect('task', projectId, { title: 't', requirement_id: req, milestone_id: m }), /只能关联一个/);
   const task = store.createDirect('task', projectId, { title: 't', requirement_id: req });
   assert.match(confirmOne(store, projectId, { op: 'update', type: 'task', id: task, field: 'milestone_id', value: m, baseVersion: 1 }).error, /只能关联一个/);
+});
+
+test('证据和它证明的值绑在一起：对象级证据不算字段的证据；智能体不能引用已有证据；附到字段要写明证明的值；外部值变了，之前的提交标过期', t => {
+  const { store, projectId } = setup(t);
+  // 建对象时附的已确认证据：只算对象本身和「要证据」的字段（记下证明的值），不算其他字段
+  const req = store.createDirect('requirement', projectId, { level: '小需求', title: '录单', acceptance: '已验收', delivery: '已确认交付' }, { evidence: [verified(1)] });
+  assert.equal(store.assurance('requirement', req, ''), '已确认', '对象本身有证据');
+  assert.equal(store.assurance('requirement', req, 'acceptance'), '已确认', '已验收要证据，证据明确挂在这个字段、这个值上');
+  assert.equal(store.assurance('requirement', req, 'delivery'), '待验证', '对象级证据不算交付确认的证据');
+  // 改了值：旧值的证据不支撑新值
+  assert.equal(confirmOne(store, projectId, { op: 'update', type: 'requirement', id: req, field: 'acceptance', value: '返修', baseVersion: 1 }).state, 'confirmed');
+  assert.equal(store.assurance('requirement', req, 'acceptance'), '待验证');
+  assert.equal(store.assurance('requirement', req, ''), '已确认', '对象级证据还在，只是不算字段的');
+  // 引用已有证据（即使已核实）一律拒绝，要附新证据
+  const other = store.createDirect('requirement', projectId, { level: '小需求', title: '排课' });
+  const e1 = store.addEvidence(projectId, verified(5));
+  const reject = (item, re) => assert.throws(() => submitOne(store, projectId, item), e => e.status === 422 && re.test(e.message));
+  reject({ op: 'suggest', type: 'requirement', id: other, field: 'acceptance', value: '已验收', baseVersion: 1, evidence: [{ id: e1 }] }, /不能引用已有证据/);
+  reject({ op: 'evidence', type: 'requirement', id: other, field: 'acceptance', value: null, baseVersion: 1, evidence: [{ id: e1 }] }, /不能引用已有证据/);
+  // 附到字段的证据：必须写明证明的值，值要合法
+  reject({ op: 'evidence', type: 'requirement', id: other, field: 'acceptance', baseVersion: 1, evidence: [ev(6)] }, /写明它证明的值/);
+  reject({ op: 'evidence', type: 'requirement', id: other, field: 'dev_status', value: '随便写的状态', baseVersion: 1, evidence: [ev(6)] }, /只能取/);
+  reject({ op: 'evidence', type: 'requirement', id: other, value: '已上线', baseVersion: 1, evidence: [ev(6)] }, /不写 value/);
+  // 外部字段：提交后、确认前外部值变了 → 版本 +1，这条附证据标过期，不会挂到新值上
+  const src = store.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl' }, fields: ['dev_status'] });
+  store.registerExternal('requirement', other, 'dev_status', src);
+  store.syncExternal('requirement', other, 'dev_status', { value: '开发中', evidence: table(7) });
+  const v = store.get('requirement', other).version;
+  const sub = submitOne(store, projectId, { op: 'evidence', type: 'requirement', id: other, field: 'dev_status', value: '开发中', baseVersion: v, evidence: [ev(7)] });
+  store.syncExternal('requirement', other, 'dev_status', { value: '测试中', evidence: table(7, 2) });
+  assert.equal(store.get('requirement', other).version, v + 1);
+  assert.equal(store.confirm(sub.id, { by: '常浩' }).results[0].state, 'stale');
+  assert.equal(store.fieldView('requirement', other, 'dev_status').value, '测试中', '没有生成冲突');
+  assert.throws(() => store.raiseConflict('requirement', other, 'dev_status', { value: '乱写', evidenceId: store.addEvidence(projectId, ev(8)) }), /只能取/);
 });
 

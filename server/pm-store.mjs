@@ -57,7 +57,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   const projectOf = (type, id) => (type === 'project' ? id : must(type, id).project_id);
   const children = id => db.prepare('SELECT * FROM pm_requirements WHERE parent_id=?').all(id);
   const external = (type, id, field) => db.prepare('SELECT * FROM pm_external_fields WHERE target_type=? AND target_id=? AND field=?').get(type, id, field);
-  const evidenceFor = (type, id, field) => db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type=? AND l.target_id=? AND (l.field=? OR l.field='')").all(type, id, field ?? '');
+  // 字段当前值（登记了外部来源的取外部原始值），JSON 形式，用来和证据挂接时记下的值比。
+  const currentJson = (type, id, field) => { const x = external(type, id, field); return JSON.stringify((x ? parse(x.external_value) : row(type, id)?.[field]) ?? null); };
+  // 某个字段的证据：只算挂在这个字段上、证明的值等于字段当前值的；field 为空时是对象本身的证据。对象级证据不算任何字段的证据。
+  const evidenceFor = (type, id, field) => (field
+    ? db.prepare('SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type=? AND l.target_id=? AND l.field=? AND l.value=?').all(type, id, field, currentJson(type, id, field))
+    : db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type=? AND l.target_id=? AND l.field=''").all(type, id));
 
   function event(e) {
     if (!EVENT_TYPES.includes(e.type)) throw fail(422, `没有这类事件：${e.type}`);
@@ -76,13 +81,16 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       .run(id, projectId, ev.sourceSystem, JSON.stringify(ev.locator), ev.url ?? null, ev.occurredAt ?? null, ev.collectedAt ?? stamp(), ev.excerpt ?? null, ev.verifiedBy ?? null, ev.verifiedAt ?? null, tier);
     return id;
   }
-  const link = (evidenceId, type, id, field) => db.prepare('INSERT OR IGNORE INTO pm_evidence_links (evidence_id,target_type,target_id,field) VALUES (?,?,?,?)').run(evidenceId, type, id, field ?? '');
+  // 挂证据：挂到字段时必须写明证明的值（value，原值，存成 JSON）；挂到对象或事件时 field 为空、不带值。
+  const link = (evidenceId, type, id, field, value) => db.prepare('INSERT OR REPLACE INTO pm_evidence_links (evidence_id,target_type,target_id,field,value) VALUES (?,?,?,?,?)').run(evidenceId, type, id, field ?? '', field ? JSON.stringify(value ?? null) : null);
   // 提交项里的证据：已有证据给 { id }，新证据给完整字段；返回证据 ID 列表。
-  // field 为 null 表示这批证据不支撑对象的当前值（例如证明的是另一个值），只挂到事件上。agent：智能体交来的，一律「待验证」。
-  const attach = (projectId, list, type, id, field, { agent = false } = {}) => (list || []).map(ev => {
+  // field 为 null：这批证据不支撑对象的当前值（例如证明的是另一个值），只挂到事件上；field 为 ''：挂到对象本身；否则挂到字段，value 是它证明的值。
+  // agent：智能体交来的，一律新建、一律「待验证」，不能引用已有证据（提交时已拦，这里再兜一次）。
+  const attach = (projectId, list, type, id, field, { agent = false, value } = {}) => (list || []).map(ev => {
+    if (ev.id && agent) throw fail(422, '智能体不能引用已有证据，请附新的证据记录');
     if (ev.id && !db.prepare('SELECT 1 FROM pm_evidence WHERE id=? AND project_id=?').get(ev.id, projectId)) throw fail(422, `没有这条证据：${ev.id}`);
     const evidenceId = ev.id ?? addEvidence(projectId, ev, { agent });
-    if (field !== null) link(evidenceId, type, id, field); return evidenceId;
+    if (field !== null) link(evidenceId, type, id, field, value); return evidenceId;
   });
   const linkAll = (ids, eventId) => { for (const e of ids) link(e, 'event', eventId, ''); };
   // 字段值变了：旧值的证据不再挂在这个字段上（它们仍挂在当时的事件上），keep 是这次新附的证据。
@@ -108,7 +116,10 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     if (type === 'metric') db.prepare('INSERT INTO pm_metric_versions (id,metric_id,version_no,effective_at,change,reason,confirmed_by,content,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(newId('mtv'), id, 1, occurredAt ?? at, '首个版本', null, by ?? null, JSON.stringify(pick(values, METRIC_DEFINITION_FIELDS)), at);
     const eventId = event({ projectId: pid, type: '创建', targetType: type, targetId: id, after: values, by, occurredAt, itemId });
-    linkAll(attach(pid, evidence, type, id, '', { agent }), eventId);
+    const ids = attach(pid, evidence, type, id, '', { agent });
+    linkAll(ids, eventId);
+    // 要证据的字段明确挂到字段上、记下证明的值；对象级挂接不算任何字段的证据。
+    for (const k of cols) if (t.fields[k].needsEvidence?.includes(values[k])) for (const e of ids) link(e, type, id, k, values[k]);
     return id;
   }
   // 引用字段（父需求、所属阶段、工作线……）必须指向同一项目里存在的对象。
@@ -225,7 +236,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       const sameSource = evidence && cur && !changed && cur.source_system === evidence.sourceSystem && cur.locator === JSON.stringify(evidence.locator);
       const evidenceId = evidence && !sameSource ? addEvidence(projectId, evidence) : null;
       if (changed) unlinkField(type, id, field, evidenceId ? [evidenceId] : []);
-      if (evidenceId) link(evidenceId, type, id, field);
+      if (evidenceId) link(evidenceId, type, id, field, value);
       const expected = x.ruling_value != null ? parse(x.ruling_value) : parse(x.conflict_value);
       const state = x.conflict_state !== '无' && same(value, expected) ? '无' : x.conflict_state;
       const cleared = state === '无' && x.conflict_state !== '无';
@@ -234,6 +245,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
         WHERE target_type=? AND target_id=? AND field=?`)
         .run(JSON.stringify(value), evidenceId ?? (changed ? null : x.external_evidence_id), state, changed ? at : x.last_change_at, type, id, field);
       db.prepare('UPDATE pm_sources SET last_sync_at=?, updated_at=? WHERE id=?').run(at, at, x.source_id);
+      // 外部值变了也算对象变了：版本 +1，提交时基于旧外部值的待确认项（含附证据）确认时会标过期。
+      if (changed) db.prepare(`UPDATE ${typeOf(type).table} SET version=version+1, updated_at=? WHERE id=?`).run(at, id);
       if (changed || cleared || evidenceId) {
         const summary = [cleared && '外部值与裁定一致，冲突解除', !changed && evidenceId && '外部值没变，换了出处'].filter(Boolean).join('；') || undefined;
         const eventId = event({ projectId, type: '同步', targetType: type, targetId: id, field, before: old, after: value, summary });
@@ -246,6 +259,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   function raiseConflict(type, id, field, { value, evidenceId }) {
     const x = external(type, id, field); if (!x) throw fail(404, '这个字段没有登记外部来源');
     if (!evidenceId || !db.prepare('SELECT 1 FROM pm_evidence WHERE id=?').get(evidenceId)) throw fail(422, '生成冲突要有证据');
+    const bad = fieldError(type, field, value); if (bad) throw fail(422, bad);
     if (same(parse(x.external_value), value)) return { state: x.conflict_state };
     db.prepare("UPDATE pm_external_fields SET conflict_state='冲突中', conflict_value=?, conflict_evidence_id=?, ruling_value=NULL, ruling_reason=NULL, ruling_at=NULL, ruling_external_value=NULL WHERE target_type=? AND target_id=? AND field=?")
       .run(JSON.stringify(value), evidenceId, type, id, field);
@@ -281,7 +295,10 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     if (!OPS.includes(it.op)) return `${at}：op 只能是 ${OPS.join(' / ')}`;
     if (!PM_TYPES[it.type]) return `${at}：没有这类对象 ${it.type}`;
     if (it.evidence !== undefined && !Array.isArray(it.evidence)) return `${at}：evidence 要是数组`;
-    for (const ev of it.evidence || []) { const err = ev?.id ? null : evidenceError(ev, { agent: true }); if (err) return `${at}：${err}`; }
+    for (const ev of it.evidence || []) {
+      if (ev?.id) return `${at}：智能体不能引用已有证据（${ev.id}），请附新的证据记录（按「待验证」）`;
+      const err = evidenceError(ev, { agent: true }); if (err) return `${at}：${err}`;
+    }
     const hasEvidence = (it.evidence || []).length > 0;
     if (it.op === 'create') {
       if (it.type === 'project') return `${at}：智能体不能新建项目`;
@@ -302,8 +319,9 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     if (!Number.isInteger(it.baseVersion)) return `${at}：要写提交时看到的 baseVersion`;
     if (it.op === 'evidence') {
       if (!hasEvidence) return `${at}：evidence 要给证据`;
-      if (it.field != null && !typeOf(it.type).fields[it.field]) return `${at}：${it.type} 没有字段 ${it.field}`;
-      return null;
+      if (it.field == null) return it.value === undefined ? null : `${at}：挂到对象本身的证据不写 value`;
+      if (it.value === undefined) return `${at}：附到字段的证据要写明它证明的值（value）`;
+      const bad = fieldError(it.type, it.field, it.value); return bad ? `${at}：${bad}` : null;
     }
     const err = fieldError(it.type, it.field, it.value) ?? refError(it.type, it.field, it.value, projectId); if (err) return `${at}：${err}`;
     const isExternal = !!external(it.type, it.id, it.field);
@@ -377,15 +395,16 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
             // 证据证明的值和当前值不同时，不挂在字段上（它不支撑当前值）；外部权威字段由此生成冲突。
             const x = it.field ? external(it.type, it.targetId, it.field) : null;
             const current = x ? parse(x.external_value) : it.field ? target[it.field] ?? null : null;
-            const supportsCurrent = it.value == null || same(it.value, current);
-            const ids = attach(s.projectId, it.evidence, it.type, it.targetId, supportsCurrent ? (it.field ?? '') : null, { agent: true });
+            // 附到字段的证据写明了证明的值（提交时必填）：等于确认时的当前值才挂到字段；对象本身的证据挂到对象。
+            const supportsCurrent = !it.field || same(it.value, current);
+            const ids = attach(s.projectId, it.evidence, it.type, it.targetId, supportsCurrent ? (it.field ?? '') : null, { agent: true, value: current });
             if (!supportsCurrent && x) raiseConflict(it.type, it.targetId, it.field, { value: it.value, evidenceId: ids[0] });
             const eventId = event({ projectId: s.projectId, type: '证据', targetType: it.type, targetId: it.targetId, field: it.field, after: { evidence: ids, value: it.value ?? null }, by, itemId: it.id });
             linkAll(ids, eventId);
             return done({ state: 'confirmed', eventId });
           }
           if (external(it.type, it.targetId, it.field)) throw fail(422, `${it.type}.${it.field} 以外部来源为准，不能在牛马之家改`);
-          const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, it.field, { agent: true });
+          const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, it.field, { agent: true, value: it.value });
           return done({ state: 'confirmed', eventId: apply(it.type, target, it.field, it.value, { by, reason: it.reason, evidenceIds, itemId: it.id }) });
         });
       } catch (error) {
@@ -465,7 +484,9 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
 
   return {
     projects, project, get: row, requirementTree, metricVersions, events, correct, assurance, fieldView,
-    addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)), linkEvidence: link,
+    addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)),
+    // 页面手工挂证据：挂到字段时不写值就记为字段当前值。
+    linkEvidence: (evidenceId, type, id, field, value) => link(evidenceId, type, id, field, field && value === undefined ? JSON.parse(currentJson(type, id, field)) : value),
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict,

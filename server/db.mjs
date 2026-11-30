@@ -306,8 +306,9 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_system TEXT NOT NULL, locator TEXT NOT NULL, url TEXT,
     occurred_at TEXT, collected_at TEXT NOT NULL, excerpt TEXT, verified_by TEXT, verified_at TEXT, tier TEXT NOT NULL
   );
+  -- 证据挂接：field='' 是挂到对象本身（或事件）；挂到字段时 value 记这条证据证明的那个值（JSON），只在字段当前值等于它时才算这个字段的证据。
   CREATE TABLE IF NOT EXISTS pm_evidence_links (
-    evidence_id TEXT NOT NULL REFERENCES pm_evidence(id), target_type TEXT NOT NULL, target_id TEXT NOT NULL, field TEXT NOT NULL DEFAULT '',
+    evidence_id TEXT NOT NULL REFERENCES pm_evidence(id), target_type TEXT NOT NULL, target_id TEXT NOT NULL, field TEXT NOT NULL DEFAULT '', value TEXT,
     PRIMARY KEY (evidence_id, target_type, target_id, field)
   );
   -- 来源登记：这个项目读哪个群、哪张表、哪份文档，负责哪些字段，同步到哪；上次同步成功时间记在这里（§3 新鲜度）。
