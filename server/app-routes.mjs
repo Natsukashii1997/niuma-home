@@ -43,7 +43,7 @@ export function pageRoutes(db, reportOptions, calendarOptions, options = {}) {
     ...userRoutes(userServices),                                 // 策略页：时间线、月度用户策略 v1 / v2、时间线裁定
     ...deliveryRoutes(db),                                       // 首页交付月四环节
     ...projectRoutes(projectServices),                           // 项目页
-    ...pmRoutes(projectServices),                                // 项目状态中心 #/pm（门 A～C 不进侧栏，规划 §7）
+    ...pmRoutes(projectServices, options.pmImport),              // 项目状态中心 #/pm（入口切换前不进侧栏，规划 §7）
     ...mentorRoutes(projectServices),                            // 带教页
     ...kbRoutes(projectServices),                                // 飞书知识库页、Chrome 收藏插件
     ...agentRoutes(db, { ...projectServices, userStrategy: userServices.userStrategy, strategy: userServices.strategy }), // 外部 AI 经 workdesk MCP 进来（不是页面上的「Agent」页）

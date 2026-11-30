@@ -19,7 +19,7 @@ const width = Number(opt("--width", 1440));
 const strict = args.includes("--strict");
 const chromePath = process.env.NIUMA_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const ROUTES = ["", "user/timeline", "user/timeline/country", "user/timeline/anomalies", "user/strategy", "user/playbook",
-  "marketing/plans", "marketing/prices", "marketing/materials", "marketing/brief", "voice", "projects/board", "projects/campaign", "projects/overview",
+  "marketing/plans", "marketing/prices", "marketing/materials", "marketing/brief", "voice", "projects/board", "projects/campaign", "projects/overview", "pm",
   "mentor", "mentor/path", "brand", "business", "assistants", "reports", "kb", "settings"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((r) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)); }); });
