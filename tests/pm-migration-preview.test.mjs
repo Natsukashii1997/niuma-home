@@ -254,3 +254,37 @@ test('NMP112-P2-02：逐来源列原始读取条数、映射出的条目、冲�
   assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 0 \| 1 \|/);
   assert.match(md, /〔飞书推进计划〕/);
 });
+
+// ---------- #112 第 2 次审查返修（常浩授权续审）的回归测试 ----------
+test('NMP112-P1-01（续）：引用目标类型不对、不认识的引用名都报；飞书叶子外部字段按正式路径登记，之后在它下面挂子项被拦；只作说明的引用目标没建成也报', () => {
+  const items = [
+    { key: 'ph', object: 'phase', values: { name: '内测', seq: 1 }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: 'r0', object: 'requirement', values: { level: '功能点', title: '需求' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: 'm1', object: 'milestone', values: { name: '错挂' }, refs: { phase: 'r0' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: 'm2', object: 'milestone', values: { name: '怪引用' }, refs: { owner: 'ph' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: '飞书功能清单:t:leaf', object: 'requirement', values: { level: '功能点', title: '录单' }, external: { dev_status: { raw: '已上线', value: '已上线' }, launch_date: { raw: null, value: '2026-11-04' } }, evidence: table(9), tier: '待验证' },
+    { key: 'k1', object: 'requirement', values: { level: '小需求', title: '录单改进' }, refs: { requirement: '飞书功能清单:t:leaf' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: 'bad', object: 'decision', values: { status: '已决定', question: 'Q' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+    { key: 'e1', object: 'event', values: { type: '回填', summary: 'x' }, refs: { requirement: 'k1' }, evidence: okEv('/x/a.md'), tier: '待验证' },
+  ];
+  const [p] = buildPreview([{ project: '试', sources: [], items, conflicts: [], unknowns: [] }]).projects;
+  const by = k => p.problems.filter(x => x.at === `试｜${k}`).map(x => x.problem).join('；');
+  assert.match(by('m1'), /引用 phase「r0」指向的是 requirement，要的是 phase/);
+  assert.match(by('m2'), /不认识的引用 owner/);
+  assert.equal(by('飞书功能清单:t:leaf'), '', '外部字段登记成功');
+  assert.match(by('k1'), /试入库失败：.*带着开发状态等叶子字段（或登记了外部来源），不能直接挂子项/);
+  assert.match(by('e1'), /引用 requirement 的「k1」没建成/);
+});
+
+test('NMP112-P2-02（续）：同名文件按完整路径区分，分不出的归「归属不明确」；source 不是登记名的冲突照样落进一行；每条恰好计一次', () => {
+  const sources = [{ name: '销售总结', path: 'sales/summary.md', version: 'v', read: '完整' }, { name: '班主任总结', path: 'class/summary.md', version: 'v', read: '完整' }];
+  const items = [
+    { key: 'class/summary.md#1', object: 'event', values: { type: '回填', summary: 'a' }, evidence: okEv('/root/class/summary.md'), tier: '待验证' },
+    { key: 'other/summary.md#1', object: 'event', values: { type: '回填', summary: 'b' }, evidence: okEv('/root/other/summary.md'), tier: '待验证' },
+  ];
+  const conflicts = [{ source: '班主任访谈', about: '时间不一致', sides: [{ value: 'x', key: 'class/summary.md#1' }, { value: 'y', key: 'z' }] }];
+  const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 销售总结 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
+  assert.match(md, /\| 班主任总结 \| v \| 完整 \| — \| 1：event 1 \| 1 \| 0 \|/);
+  assert.match(md, /\| （归属不明确） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
+});

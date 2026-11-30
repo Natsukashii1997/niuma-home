@@ -195,23 +195,22 @@ export function buildPreview(parts, { tryImport = true } = {}) {
 
 const countBy = (list, f) => list.reduce((m, x) => ((m[f(x)] = (m[f(x)] || 0) + 1), m), {});
 const fmtCounts = c => Object.entries(c).sort().map(([k, n]) => `${k} ${n}`).join('、') || '无';
-// 归属来源（NMP112-P2-02）：每条条目、冲突、未知恰好落进一个统计桶。飞书条目按自然键前缀；其余先拿完整路径比，再拿文件名比，
-// 只对上一个来源才归它，对上多个归「归属不明确」，一个都对不上归「跨来源或没写来源」。冲突、未知写了 source 的，source 是登记过的来源名就用，
+// 归属来源（NMP112-P2-02）：每条条目、冲突、未知恰好落进一个统计桶。飞书条目按自然键前缀；其余按对上的最长路径片段归，
+// 最长的并列归「归属不明确」，一个都对不上归「跨来源或没写来源」。冲突、未知写了 source 的，source 是登记过的来源名就用，
 // 不是就把它当文字再比一遍，不会因为名字对不上而从统计里消失。
 const OTHER = '（跨来源或没写来源）', AMBIGUOUS = '（归属不明确）';
 function attribution(sources) {
   // 清单里来源的「路径」常是描述（「progress/2026-11-18、2026-11-24；drafts/…」），拆出里面的路径和文件名逐个比。
   const pieces = t => String(t ?? '').split(/[、；;，,\s（）()]+/).filter(x => /[/.]/.test(x) && x.length > 3);
-  const marks = sources.map(s => {
-    const full = [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(m => m && m.includes('/') && m.length > 3))];
-    const base = [...new Set([...full, ...pieces(s.path), ...pieces(s.name)].map(m => path.basename(m)).filter(m => m.length > 3))];
-    return { name: s.name, full, base };
-  });
-  const pick = (text, kind) => [...new Set(marks.filter(m => m[kind].some(x => text.includes(x))).map(m => m.name))];
+  // 每个来源的标记：路径、拆出来的路径片段和文件名。条目文字里对上的标记取最长的那段比：最长的只属于一个来源才归它，
+  // 并列最长的算「归属不明确」——这样完整路径自然优先于文件名，公共前缀（如 /Users/…/Application）也不会把所有来源都拉进来。
+  const marks = sources.map(s => ({ name: s.name, marks: [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean).flatMap(m => [m, path.basename(m)]).filter(m => m.length > 3))] }));
   const find = raw => {
     const text = String(raw);
-    for (const kind of ['full', 'base']) { const hit = pick(text, kind); if (hit.length === 1) return hit[0]; if (hit.length > 1) return AMBIGUOUS; }
-    return OTHER;
+    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => text.includes(x)).map(x => x.length)) })).filter(m => m.len > 0);
+    if (!best.length) return OTHER;
+    const top = Math.max(...best.map(m => m.len)), winners = [...new Set(best.filter(m => m.len === top).map(m => m.name))];
+    return winners.length === 1 ? winners[0] : AMBIGUOUS;
   };
   const names = new Set(sources.map(s => s.name));
   return {
