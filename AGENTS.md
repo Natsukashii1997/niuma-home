@@ -79,6 +79,7 @@ scripts/
   health-check.sh    每日巡检（只读；--install 装成 launchd 任务）
   internal-voice-pull.mjs  内部原声命令行拉取（隔离数据目录试拉用；服务在跑时走接口）
   migrate-voice-db.mjs  一次性迁移：把会话三张表从主库搬到 internal-voice.db（默认只预览，#82）
+  pm-migration-preview.mjs  项目回填的迁移预览与差异报告（#108，只读不入库；飞书三张表经 server/pm-sidebar-feishu.mjs 读，其余来源用 Claude 整理的清单）
   hooks/             git 钩子转发脚本（装法见「运行」；实现在 agent-kit git-hooks/，本仓库差异写在 scripts/hooks.json）：commit-msg 查修复类提交的「同类：」一行，pre-push 推送前跑 npm test
 docs/
   agents/            Matt Pocock 技能读的约定：issue 看板、分流标签、领域文档
