@@ -515,6 +515,19 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 - 失败：主执行方失败且没设备用方 → `502`，错误写明哪家、什么原因、没设备用方、未自动换家，并指向「设置 → AI 接入」；设了备用方只转交一次，两家都失败 → `502`，不重试。
 - 调用日志 `<数据目录>/logs/ai-calls.jsonl`：每次调用一行 `{ at, feature, planned, access, attempts: [{ executor, ok, reason?, model?, ms }], ok, executor, model?, handoff? }`，不记内容。
 
+## 项目状态中心 · 数据形状（2026-11-30，#104，门 A1；按规划 v13 简化版）
+
+「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*`（#105）和 MCP 工具 `pm_*`（#106）另节补。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
+
+- **对象**：project、phase、milestone、requirement（需求树，`parent_id`；工作线是文本字段 `workstream`）、task（可选关联一个 `requirement_id` 或一个 `milestone_id`，两个不能都填）、metric（`pm_metric_versions` 版本、`pm_metric_checks` 对账）、decision、risk。v13 不建交付物、任务多对多、工作线、按项目授权四张表。ID 一律 `pm-<前缀>-<12 位十六进制>`，不和旧项目 ID 混用。每个可改的行带 `version`，每次确认 +1。
+- **谁能改**（`pm-model.mjs` 的 `who`）：`agent` 智能体可提交（待确认）；`owner` 只能常浩定，智能体只能交 `op=suggest`；`system` 只由服务端写。外部权威字段（登记在 `pm_external_fields`，如侧边栏的开发状态、上线日期）不接受新值也不接受建议，只接受附证据（`op=evidence`）。智能体新建决策必须带 `status:'待决策'` 和 `question`。不在白名单的提交回 422，`code=PM_NOT_ALLOWED`，`errors` 逐项列原因。
+- **提交项**：`{ op: create | update | evidence | suggest, type, id?, field?, baseVersion?, value? | values?, evidence?: [{ id } | { sourceSystem, locator, url?, occurredAt?, excerpt? }], reason? }`。除 create 外都要 `baseVersion`（附证据也要）。整个提交带 `idempotencyKey`：同 key 同内容（同提交方）返回同一个提交，否则 409 `PM_IDEMPOTENCY_CONFLICT`。
+- **确认**：逐项一个事务；进事务后重读提交项状态，只从 `pending` 改走（条件更新），重复确认不会重复执行；`baseVersion` 不等于当前版本的标 `stale`，不覆盖；某一项违反规则只回滚这一项、单独标 `failed` 带原因。提交项状态：`pending / confirmed / stale / failed / rejected`；没有待确认项后整个提交为 `decided`。预览里每项带 `hints`（只提示、不拦的规则）。
+- **转换规则**（§6.2）：验收改「已验收」、对账结论（四种都算，新建时也算）必须至少挂一条证据；开发状态、上线日期、交付确认、验收只写在叶子需求上（模块即使没有子项也不是叶子），父级只显示汇总（`rollup.label`：未拆分 / 不纳入范围 / 已上线 / 部分上线 / 推进中 / 未开始，`counts`、`paused`）；带着叶子字段的需求不能直接挂子项，需求不能挂出环；同一项目最多一个进行中的阶段；里程碑改计划日期要写原因（事件类型「改期」）；对账必须写指标和指标版本，版本必须是该指标的版本；指标「已定稿」后改口径字段自动新开 `pm_metric_versions` 一版。只提示：上一阶段没完成就前进、项目当前阶段指向非进行中的阶段、项目结束时最后阶段还有未验收的里程碑。
+- **事件**：`pm_events` 只追加，触发器禁止改删；记错的追加一条「更正」（`corrects_event_id`），读出时原事件带 `corrected: true`。`occurred_at` 是事情发生的时间，`recorded_at` 是写入时间。
+- **证据**：`pm_evidence`（来源系统七选一、定位 JSON、链接、摘录不超过 300 字、档位 已确认 / 待验证 / 未知），经 `pm_evidence_links` 挂到对象字段或事件。定位按来源必填（`LOCATOR_KEYS`）：飞书消息、常浩私聊 `messageId`；飞书文档 `docToken`+`revision`；飞书多维表格 `appToken`+`tableId`+`recordId`+`revision`（读到时的表版本）；牛马之家确认 `submissionItemId`；本地文件 `path` 加 `line` / `heading` / `jsonPath` 之一；记忆日报 `docToken`+`date`。智能体交的证据一律「待验证」，不能自选档位；「已确认」只由常浩核实（`verifyEvidence`，记核实人和时间）。没有任何证据时按「待验证」显示。**证据只支撑它对应的那个值**：挂到字段的证据在 `pm_evidence_links.value` 记下它证明的值，字段的证据只算「挂在这个字段、证明值等于当前值」的；挂到对象本身（`field=''`）的证据不算任何字段的证据。建对象时附的证据挂到对象、「创建」事件，以及要证据的字段（带值）；智能体不能引用已有证据，只能附新证据（一律「待验证」）；附到字段的证据必须写明证明的值（`value`，按字段取值校验），等于确认时的当前值才挂到字段，否则只挂到「证据」事件（外部权威字段由此生成冲突）；字段值一变，旧证据就从这个字段上解开（仍挂在当时的事件上），要证据的新值必须这次附上证据；外部值同步变化也让对象版本 +1，之前基于旧值的待确认项会标过期。建对象时按实际挂上的证据判断，不收调用方自报的数量。挂证据只有两条路：提交附证据（常浩确认），或建对象时一起附（页面、迁移可以引用同项目的已有证据）；没有单独的手工挂接入口。证据一律不能跨项目（引用、生成冲突都查）。
+- **外部权威字段**（§3）：登记时字段要存在、来源（`addSource`）要属于同一项目并在 `fields` 里负责这个字段；需求上只能登记叶子字段且目标得是叶子，登记过的叶子不能改成模块。外部原始值（带证据，值变了没给新证据就不再挂旧证据；值没变但换了出处记一条「同步」事件，同一出处不重复记）、冲突状态（无 / 冲突中）、常浩裁定，外加外部值上次变化时间；上次同步成功时间记在来源 `pm_sources.last_sync_at`。同步到新值时：与裁定值（没有裁定时为冲突证据所指的值）一致则自动解除并清掉裁定，否则保持冲突、裁定继续有效。判外部值对也一并清掉裁定，新冲突不继承旧裁定；生成冲突必须有证据。冲突中对外不返回单一 `value`，只给 `{ external, externalEvidenceId, conflict, ruling }`。
+
 ## 需求接口下线（2026-11-20 #84，2026-11-21 #88）
 
 「主线需求」页面 2026-10 已去掉，没有调用方的两组接口下线，请求会走 v3 兜底回 `501`：
