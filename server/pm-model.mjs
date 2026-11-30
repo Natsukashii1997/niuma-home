@@ -86,6 +86,16 @@ export const LOCATOR_KEYS = {
   记忆日报: ['docToken', 'date'],
 };
 export const LOCAL_FILE_ANCHORS = ['line', 'heading', 'jsonPath'];
+// 定位里除了必填项还能写哪些（白名单）。别的键一律不收，读出时也只给这些键：防止把原文塞进定位、绕过「不给智能体摘录」（#111 审查 NMP111-P1-01）。
+export const LOCATOR_OPTIONAL = {
+  飞书消息: ['chatId'], 飞书文档: ['blockId', 'paragraphId'], 飞书多维表格: ['fieldId'], 牛马之家确认: [],
+  常浩私聊: ['chatId'], 本地文件: LOCAL_FILE_ANCHORS, 记忆日报: ['heading'],
+};
+export const locatorKeys = source => [...(LOCATOR_KEYS[source] || []), ...(LOCATOR_OPTIONAL[source] || [])];
+// 定位的每个值只能是不超过这么长的字符串或数字（定位是指向原文的坐标，不是原文）。
+export const LOCATOR_VALUE_MAX = 300;
+// 来源登记（pm_sources）的定位只给这些键。
+export const SOURCE_LOCATOR_KEYS = ['appToken', 'tableId', 'docToken', 'chatId', 'path', 'url'];
 
 export function typeOf(name) {
   const t = PM_TYPES[name];

@@ -65,7 +65,7 @@ test('pm_project_list 与 pm_project_get：快照带版本与档位，冲突字�
   assert.equal(m.tiers.acceptance, '已确认');
   const [mod] = snap.requirements;
   assert.equal(mod.leaf, false);
-  assert.equal(mod.rollup.label, '未开始'); // 冲突中的叶子没有单一值，汇总时按未排期算（#109 的规则）
+  assert.deepEqual([mod.rollup.label, mod.rollup.conflicts, mod.rollup.counts], ['待裁定', 1, { 冲突中: 1 }], '冲突中的叶子不当成未排期（NMP111-P2-01）');
   assert.ok(!('dev_status' in mod));
   const [l] = mod.children;
   assert.equal(l.id, leaf);
@@ -131,4 +131,66 @@ test('凭据：没授权 pm_* 的 agent 调用 403 并记录；提交方不能�
   const r = await tool('pm_update_submit', { projectId, idempotencyKey: 'kp', items: [{ op: 'update', type: 'milestone', id: ms, field: 'acceptance', value: '已验收', baseVersion: 1, evidence: [{ sourceSystem: '飞书消息', locator: { messageId: 'om_7' } }] }] }, page);
   assert.equal(r.status, 422, '凭据名叫 page 也只按智能体白名单：已验收只能交建议');
   assert.equal(db.prepare("SELECT tool, status FROM agent_calls WHERE agent='claude-skill'").get().status, 403);
+});
+
+// ---------- #111 第 1 轮审查返修的回归测试 ----------
+test('NMP111-P1-01：证据定位不收白名单外的键、不收超长值；读出时定位也只给白名单里的键', async t => {
+  const { db, pm, tool, projectId, ms } = await setup(t);
+  for (const extra of [{ excerpt: EXCERPT }, { quote: EXCERPT }, { rawText: EXCERPT }]) {
+    const r = await tool('pm_update_submit', { projectId, idempotencyKey: `x-${Object.keys(extra)[0]}`, items: [{ op: 'evidence', type: 'milestone', id: ms, baseVersion: 1, evidence: [{ sourceSystem: '飞书消息', locator: { messageId: 'om_z', ...extra } }] }] });
+    assert.equal(r.status, 422, JSON.stringify(extra));
+    assert.match(r.body.error, /定位只能写 messageId、chatId/);
+  }
+  const long = await tool('pm_update_submit', { projectId, idempotencyKey: 'x-long', items: [{ op: 'evidence', type: 'milestone', id: ms, baseVersion: 1, evidence: [{ sourceSystem: '本地文件', locator: { path: '/a', heading: '长'.repeat(301) } }] }] });
+  assert.equal(long.status, 422);
+  // 绕过写入校验直接塞进库里的（旧数据、手工改库），读出时也滤掉
+  db.prepare("UPDATE pm_evidence SET locator=? WHERE locator=?").run(JSON.stringify({ messageId: 'om_1', rawText: EXCERPT }), JSON.stringify({ messageId: 'om_1' }));
+  db.prepare("UPDATE pm_sources SET locator=? WHERE project_id=?").run(JSON.stringify({ tableId: 'tbl', note: EXCERPT }), projectId);
+  const snap = (await tool('pm_project_get', { projectId })).body.result;
+  assert.ok(!JSON.stringify(snap).includes(EXCERPT));
+  assert.deepEqual(snap.sources[0].locator, { tableId: 'tbl' });
+  const evs = (await tool('pm_events', { projectId })).body.result;
+  assert.ok(!JSON.stringify(evs).includes(EXCERPT));
+});
+
+test('NMP111-P1-02：快照里指标带全部口径版本，每条对账引用的版本都找得到', async t => {
+  const { pm, tool, projectId } = await setup(t);
+  const met = pm.createDirect('metric', projectId, { code: 'M-01', name: '新签金额', formula: 'A', status: '已定稿' });
+  const v1 = pm.metricVersions(met)[0].id;
+  const chk = (version, n) => pm.createDirect('metric_check', projectId, { metric_id: met, metric_version_id: version, period: `2026-${n}`, conclusion: '一致' }, { evidence: [{ sourceSystem: '本地文件', locator: { path: '/k.xlsx', line: n }, excerpt: EXCERPT }] });
+  chk(v1, 10);
+  pm.confirm(pm.submitOwner({ projectId, idempotencyKey: 'm2', items: [{ op: 'update', type: 'metric', id: met, field: 'formula', value: 'B', baseVersion: 1, reason: '口径调整' }] }).id, { by: '常浩' });
+  const v2 = pm.metricVersions(met)[1].id;
+  chk(v2, 11);
+  const snap = (await tool('pm_project_get', { projectId })).body.result;
+  const m = snap.metrics.find(x => x.id === met);
+  assert.deepEqual(m.versions.map(v => [v.version_no, v.content.formula, v.reason]), [[1, 'A', null], [2, 'B', '口径调整']]);
+  for (const c of snap.metricChecks) assert.ok(m.versions.some(v => v.id === c.metric_version_id), c.period);
+  assert.ok(!JSON.stringify(snap).includes(EXCERPT));
+});
+
+test('NMP111-P2-01：冲突中的字段档位两边各给，不给单一档位', async t => {
+  const { pm, tool, projectId, leaf } = await setup(t);
+  const extEv = pm.fieldView('requirement', leaf, 'dev_status').externalEvidenceId;
+  pm.verifyEvidence(extEv, { by: '常浩' });
+  const snap = (await tool('pm_project_get', { projectId })).body.result;
+  assert.deepEqual(snap.requirements[0].children[0].tiers.dev_status, { state: '冲突中', external: '已确认', conflict: '待验证' });
+});
+
+test('NMP111-P2-02：事件时间统一成 UTC，按真实时间排序和筛选；since 严格校验；只取需要的条数', async t => {
+  const { pm, tool, projectId } = await setup(t);
+  const p2 = pm.createDirect('project', null, { name: '时区' });
+  pm.createDirect('task', p2, { title: '东八区早上' }, { occurredAt: '2026-11-30T00:30:00+08:00' }); // UTC 11-29 16:30
+  pm.createDirect('task', p2, { title: 'UTC 晚上' }, { occurredAt: '2026-11-29T20:00:00Z' });        // UTC 11-29 20:00
+  pm.createDirect('task', p2, { title: '只写日期' }, { occurredAt: '2026-11-29' });                   // 北京 11-29 0 点 = UTC 11-28 16:00
+  const all = (await tool('pm_events', { projectId: p2 })).body.result.filter(e => e.target_type === 'task');
+  assert.deepEqual(all.map(e => e.after.title), ['只写日期', '东八区早上', 'UTC 晚上']);
+  assert.deepEqual(all.map(e => e.occurred_at), ['2026-11-28T16:00:00.000Z', '2026-11-29T16:30:00.000Z', '2026-11-29T20:00:00.000Z']);
+  // 项目本身的「创建」事件发生在 11-30（测试时钟），是最晚的一条
+  const tasks = r => r.body.result.map(e => e.after?.title ?? e.after?.name);
+  assert.deepEqual(tasks(await tool('pm_events', { projectId: p2, limit: 2 })), ['UTC 晚上', '时区']);
+  assert.deepEqual(tasks(await tool('pm_events', { projectId: p2, since: '2026-11-29T18:00:00+00:00' })), ['UTC 晚上', '时区']);
+  assert.deepEqual(tasks(await tool('pm_events', { projectId: p2, since: '2026-11-30' })), ['东八区早上', 'UTC 晚上', '时区'], '北京 11-30 0 点（UTC 11-29 16:00）之后');
+  for (const bad of ['2026-99-99', '2026-02-30', '2026-11-29T20:00:00', '2026-11-29x', '昨天']) assert.equal((await tool('pm_events', { projectId: p2, since: bad })).status, 400, bad);
+  assert.throws(() => pm.createDirect('task', p2, { title: 'x' }, { occurredAt: '2026-13-01' }), /事件发生时间不合法/);
 });
