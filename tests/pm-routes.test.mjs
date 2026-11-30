@@ -349,7 +349,7 @@ test('NMP110-P1-02（第 2 轮）：预览后子树里有节点从「模块」�
   const c = pm.createDirect('requirement', projectId, { level: '模块', title: 'C', parent_id: m });
   const pv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: m, field: 'scope_status', value: '不做', baseVersion: 1 }]);
   assert.deepEqual(pv.items.map(i => i.targetId), [m], 'C 是模块，预览时不是叶子');
-  assert.deepEqual(pv.items[0].guard.subtree, [{ id: c, parent_id: m, level: '模块', leaf: false }]);
+  assert.deepEqual(pv.items[0].guard.subtree, [{ id: c, parent_id: m, level: '模块', leaf: false, scope_status: null }]);
   await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: c, field: 'level', value: '功能点', baseVersion: 1 }]));
   const r = await confirmAll(call, pv);
   assert.deepEqual(r.results.map(x => x.state), ['stale']);
@@ -400,4 +400,56 @@ test('NMP110-P2-10：处理冲突时 externalIsRight 只能是布尔值，"false
   const ok = (await call('POST', '/api/v3/pm/actions/settle/preview', { type: 'requirement', id: leaf, field: 'dev_status', externalIsRight: true })).body;
   assert.equal((await call('POST', '/api/v3/pm/actions/settle/confirm', { type: 'requirement', id: leaf, field: 'dev_status', externalIsRight: true, token: ok.token })).status, 200);
   assert.equal(pm.fieldView('requirement', leaf, 'dev_status').value, '开发中');
+});
+
+// ---------- #110 第 3 轮审查返修的回归测试 ----------
+test('NMP110-P1-02（第 3 轮）：预览时叶子已经是目标值没补跟随项，预览后它被改成别的范围状态，父级那一项过期', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod, l } = tree(pm)(projectId);
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: l, field: 'scope_status', value: '不做', baseVersion: 1 }]));
+  const pv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+  assert.deepEqual(pv.items.map(i => i.targetId), [mod], 'L 已经是「不做」，不补');
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: l, field: 'scope_status', value: '确认要做', baseVersion: 2 }]));
+  assert.deepEqual((await confirmAll(call, pv)).results.map(x => x.state), ['stale']);
+  assert.equal(pm.get('requirement', mod).scope_status, null);
+});
+
+test('NMP110-P2-11：同一份提交里新建（写明范围状态）和改父级，不管顺序、不管分几次确认结果都一样；自己单独改叶子范围状态也不让父级过期', async t => {
+  const { pm, call, projectId } = await setup(t);
+  for (const order of ['建在前', '父在前', '分两次']) {
+    const { mod, f, l } = tree(pm)(projectId);
+    const create = { op: 'create', type: 'requirement', values: { level: '小需求', title: `新-${order}`, parent_id: f, scope_status: '不做' } };
+    const parent = { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 };
+    const pv = await page(call, projectId, order === '父在前' ? [parent, create] : [create, parent]);
+    if (order === '分两次') {
+      const c = pv.items.find(i => i.op === 'create');
+      assert.equal((await confirmAll(call, pv, { only: [c.id] })).results[0].state, 'confirmed');
+    }
+    const r = await confirmAll(call, pv);
+    assert.ok(r.results.every(x => x.state === 'confirmed'), `${order}：${JSON.stringify(r.results.map(x => x.state))}`);
+    assert.deepEqual([pm.get('requirement', mod).scope_status, pm.get('requirement', l).scope_status], ['不做', '不做'], order);
+  }
+  // 同一份提交里先单独改叶子（不跟随，保留「确认要做」），再改父级：父级不过期，叶子保留单独的值
+  const { mod, l } = tree(pm)(projectId);
+  const pv = await page(call, projectId, [
+    { op: 'update', type: 'requirement', id: l, field: 'scope_status', value: '确认要做', baseVersion: 1 },
+    { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '暂缓', baseVersion: 1 }]);
+  assert.equal(pv.items.length, 2);
+  assert.deepEqual((await confirmAll(call, pv)).results.map(x => x.state), ['confirmed', 'confirmed']);
+  assert.deepEqual([pm.get('requirement', mod).scope_status, pm.get('requirement', l).scope_status], ['暂缓', '确认要做']);
+});
+
+test('NMP110-P2-11：同一份提交里既改父级范围状态、又改它子树的结构（挪节点、改层级、挪进来），要求分两次提交', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod, f, l } = tree(pm)(projectId);
+  const outside = pm.createDirect('requirement', projectId, { level: '功能点', title: '外面' });
+  const parent = { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 };
+  for (const move of [
+    { op: 'update', type: 'requirement', id: l, field: 'parent_id', value: outside, baseVersion: 1 },
+    { op: 'update', type: 'requirement', id: f, field: 'level', value: '模块', baseVersion: 1 },
+    { op: 'update', type: 'requirement', id: outside, values: { parent_id: f }, baseVersion: 1 }]) {
+    const r = await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [move, parent] });
+    assert.equal(r.status, 422, JSON.stringify(move));
+    assert.match(r.body.error, /请分两次提交/);
+  }
 });
