@@ -517,7 +517,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 
 ## 项目状态中心 · 数据形状（2026-11-30，#104，门 A1；按规划 v13 简化版）
 
-「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*`（#105）和 MCP 工具 `pm_*`（#106）另节补。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
+「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*` 见下一节（#105），MCP 工具 `pm_*`（#106）另节补。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
 
 - **对象**：project、phase、milestone、requirement（需求树，`parent_id`；工作线是文本字段 `workstream`）、task（可选关联一个 `requirement_id` 或一个 `milestone_id`，两个不能都填）、metric（`pm_metric_versions` 版本、`pm_metric_checks` 对账）、decision、risk。v13 不建交付物、任务多对多、工作线、按项目授权四张表。ID 一律 `pm-<前缀>-<12 位十六进制>`，不和旧项目 ID 混用。每个可改的行带 `version`，每次确认 +1。
 - **谁能改**（`pm-model.mjs` 的 `who`）：`agent` 智能体可提交（待确认）；`owner` 只能常浩定，智能体只能交 `op=suggest`；`system` 只由服务端写。外部权威字段（登记在 `pm_external_fields`，如侧边栏的开发状态、上线日期）不接受新值也不接受建议，只接受附证据（`op=evidence`）。智能体新建决策必须带 `status:'待决策'` 和 `question`。不在白名单的提交回 422，`code=PM_NOT_ALLOWED`，`errors` 逐项列原因。
@@ -527,6 +527,18 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 - **事件**：`pm_events` 只追加，触发器禁止改删；记错的追加一条「更正」（`corrects_event_id`），读出时原事件带 `corrected: true`。`occurred_at` 是事情发生的时间，`recorded_at` 是写入时间。
 - **证据**：`pm_evidence`（来源系统七选一、定位 JSON、链接、摘录不超过 300 字、档位 已确认 / 待验证 / 未知），经 `pm_evidence_links` 挂到对象字段或事件。定位按来源必填（`LOCATOR_KEYS`）：飞书消息、常浩私聊 `messageId`；飞书文档 `docToken`+`revision`；飞书多维表格 `appToken`+`tableId`+`recordId`+`revision`（读到时的表版本）；牛马之家确认 `submissionItemId`；本地文件 `path` 加 `line` / `heading` / `jsonPath` 之一；记忆日报 `docToken`+`date`。智能体交的证据一律「待验证」，不能自选档位；「已确认」只由常浩核实（`verifyEvidence`，记核实人和时间）。没有任何证据时按「待验证」显示。**证据只支撑它对应的那个值**：挂到字段的证据在 `pm_evidence_links.value` 记下它证明的值，字段的证据只算「挂在这个字段、证明值等于当前值」的；挂到对象本身（`field=''`）的证据不算任何字段的证据。建对象时附的证据挂到对象、「创建」事件，以及要证据的字段（带值）；智能体不能引用已有证据，只能附新证据（一律「待验证」）；附到字段的证据必须写明证明的值（`value`，按字段取值校验），等于确认时的当前值才挂到字段，否则只挂到「证据」事件（外部权威字段由此生成冲突）；字段值一变，旧证据就从这个字段上解开（仍挂在当时的事件上），要证据的新值必须这次附上证据；外部值同步变化也让对象版本 +1，之前基于旧值的待确认项会标过期。建对象时按实际挂上的证据判断，不收调用方自报的数量。挂证据只有两条路：提交附证据（常浩确认），或建对象时一起附（页面、迁移可以引用同项目的已有证据）；没有单独的手工挂接入口。证据一律不能跨项目（引用、生成冲突都查）。
 - **外部权威字段**（§3）：登记时字段要存在、来源（`addSource`）要属于同一项目并在 `fields` 里负责这个字段；需求上只能登记叶子字段且目标得是叶子，登记过的叶子不能改成模块。外部原始值（带证据，值变了没给新证据就不再挂旧证据；值没变但换了出处记一条「同步」事件，同一出处不重复记）、冲突状态（无 / 冲突中）、常浩裁定，外加外部值上次变化时间；上次同步成功时间记在来源 `pm_sources.last_sync_at`。同步到新值时：与裁定值（没有裁定时为冲突证据所指的值）一致则自动解除并清掉裁定，否则保持冲突、裁定继续有效。判外部值对也一并清掉裁定，新冲突不继承旧裁定；生成冲突必须有证据。冲突中对外不返回单一 `value`，只给 `{ external, externalEvidenceId, conflict, ruling }`。
+
+## 项目状态中心 · 页面接口（2026-11-30，#105，门 A2）
+
+给 `#/pm` 页面用（门 A～C 不进侧栏），路由在 `server/routes/pm.mjs`，同源调用、只监听 127.0.0.1，和其他页面接口一样过 `checkOrigin`。智能体不调这里，只走 workdesk MCP。**确认人、核实人一律由服务端记为常浩**（`pm-model.mjs` 的 `OWNER`），请求里写的 `by` 不认。写操作只有「预览 → 确认」：
+
+- **读**：`GET /api/v3/pm/projects`；`GET /api/v3/pm/projects/:id`（项目、阶段、里程碑、需求树带汇总、任务、指标、对账、决策、待决策、风险）；`GET /api/v3/pm/projects/:id/events`（可加 `?targetType=&targetId=`，两个要一起给）；`GET /api/v3/pm/projects/:id/submissions`（可加 `?state=pending|decided`）；`GET /api/v3/pm/metrics/:id/versions`。
+- **提交预览**：`GET /api/v3/pm/submissions/:id`。在提交（服务层 `submission`）之外每项多给 `targetLabel`（对象名）、`fieldNow`（字段现在的样子，外部权威字段给外部值、冲突和裁定，外加 `version`）、`cascadeOf`（跟随项指向的父级那一项），`evidence` 每条给 `new`、`sourceSystem`、`locator`、`url`、`occurredAt`、`excerpt`、`tier` 和 `proves: { field, value }`（它证明的值；建对象、对象本身的证据为 `null`）；引用的已有证据查出原记录。
+- **确认 / 拒绝**：`POST /api/v3/pm/submissions/:id/confirm`、`POST /api/v3/pm/submissions/:id/reject`，正文 `{ only?: [提交项 ID] }`，不给就处理全部待确认项；`only` 里有不属于这个提交的 ID 回 400。确认返回 `{ submission: <预览>, results: [{ id, state, eventId?, createdId?, error? }] }`；全部项处理完提交才变 `decided`。
+- **常浩在页面上直接改**：`POST /api/v3/pm/projects/:id/changes/preview`，正文 `{ items, note?, idempotencyKey? }`（不给 key 就每次生成新的），提交项格式同智能体，生成一份 `origin: 'page'`、`agent: '常浩'` 的提交并返回预览，再用上面的确认接口。和智能体的区别只在白名单：能改 `owner` 字段（健康度、阶段、决策改已决定、验收改已验收等）、能引用同项目的已有证据 `{ id }`、能写「已确认」档位的证据（核实人和时间由服务端记）；不能用 `suggest`，`system` 字段和外部权威字段照样 422（外部权威字段只能附证据或处理冲突）。
+- **父级范围状态跟随**（§6.2，#109 审查 NMP109-SCOPE-03）：提交里把有子项的需求的 `scope_status` 改成「不做」或「暂缓」（`update` 或智能体的 `suggest`），服务端给它下面每个叶子补一条同 op、同值的跟随项（`cascadeOf` 指向父级那一项，`reason` 写「跟随父级「…」改为「…」」，基础版本取补的时候的）；已经是这个值的叶子、同一份提交里单独改了范围状态的叶子不补。常浩可以逐个取消（拒绝那一项）。跟随项只在父级那一项已确认后执行：父级还待确认就先不动；父级过期、失败或被拒，跟随项不执行（拒绝父级时一并拒掉）。
+- **单步动作**：处理冲突 `settle`（`{ type, id, field, externalIsRight }` 或 `{ type, id, field, value, reason }`）、核实证据 `verify`（`{ evidenceId }`，已是「已确认」的 409）、更正事件 `correct`（`{ eventId, summary }`）。先 `POST /api/v3/pm/actions/:kind/preview`，返回 `{ kind, args, now, change, token }`；再 `POST /api/v3/pm/actions/:kind/confirm`，正文是同样的参数加 `token`。token 绑定动作参数（只认上面列的键）和对象当前的样子，预览之后对象变了（如外部又同步了一次）或参数不同回 409 `PM_STALE`，要重新预览。
+- 422 的白名单错误带 `code: 'PM_NOT_ALLOWED'` 和逐项的 `errors`（`respond` 现在会把服务层给的 `errors` 原样带出）。
 
 ## 需求接口下线（2026-11-20 #84，2026-11-21 #88）
 

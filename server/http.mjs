@@ -33,10 +33,10 @@ export async function readBody(req) {
   try { return await readJson(req); } catch { throw failure(400, '请求内容不是有效 JSON'); }
 }
 
-// 路由处理函数的通用包装：fn(req, context) 的返回值写成 200 JSON；抛出的错误带 status 就原样回（连同 code、receipt），否则回 500 和固定文案。
+// 路由处理函数的通用包装：fn(req, context) 的返回值写成 200 JSON；抛出的错误带 status 就原样回（连同 code、errors、receipt），否则回 500 和固定文案。
 export const respond = fn => async (req, res, context) => {
   try { json(res, 200, await fn(req, context)); }
-  catch (error) { json(res, error.status || 500, { error: error.status ? error.message : '处理失败，请重新读取后再操作', ...(error.code && { code: error.code }), ...(error.receipt && { receipt: error.receipt }) }); }
+  catch (error) { json(res, error.status || 500, { error: error.status ? error.message : '处理失败，请重新读取后再操作', ...(error.code && { code: error.code }), ...(error.errors && { errors: error.errors }), ...(error.receipt && { receipt: error.receipt }) }); }
 };
 
 // 请求来源校验（全部 /api/ 路由都过，见 index.mjs）：只接受本机 Host；浏览器带 Origin 时必须等于页面同源

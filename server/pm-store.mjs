@@ -1,9 +1,10 @@
 // 项目状态中心的服务层（规划 docs/项目板块重构-行动规划-2026-11-29.md §3、§6）：对象读写、推进事件、证据、
 // 外部权威字段与冲突、待确认提交（版本检查、幂等、单项一个事务）。v13 不做按项目授权（规划 §6.5）。
 // 写入只有两条路：常浩在页面确认提交（confirm），以及门 B 的迁移入库（同样走 submission）；智能体只能 submit。
+// 常浩在页面上直接改的内容也先生成一份提交（origin=page，submitOwner）当预览，再走同一个 confirm（#105）。
 import { createHash, randomBytes } from 'node:crypto';
 import { failure } from './http.mjs';
-import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, EVENT_TYPES, METRIC_DEFINITION_FIELDS, typeOf, fieldError, agentMay } from './pm-model.mjs';
+import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = (status, message, extra) => Object.assign(failure(status, message), extra);
@@ -16,6 +17,8 @@ const decodeRow = (type, row) => {
 };
 const parse = text => (text == null ? null : JSON.parse(text));
 const OPS = ['create', 'update', 'evidence', 'suggest'];
+// 父级需求改成这两种范围状态时，下面的叶子默认跟随（§6.2 需求树父子规则）。
+const CASCADE_SCOPES = ['不做', '暂缓'];
 const filled = v => (typeof v === 'string' && v.trim() !== '') || (typeof v === 'number' && Number.isFinite(v));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -269,8 +272,9 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     return { state: '冲突中' };
   }
   // 常浩处理冲突（§3 第 2 条）：externalIsRight=判外部值对（冲突和裁定一起清掉）；否则人工裁定 { value, reason }。只由页面确认调用。
-  function settleConflict(type, id, field, { externalIsRight, value, reason, by }) {
-    return tx(() => {
+  const settleConflict = (...a) => tx(() => settle(...a));
+  function settle(type, id, field, { externalIsRight, value, reason, by }) {
+    {
       const x = external(type, id, field); if (!x || x.conflict_state === '无') throw fail(409, '这个字段没有待处理的冲突');
       if (externalIsRight) db.prepare("UPDATE pm_external_fields SET conflict_state='无', conflict_value=NULL, conflict_evidence_id=NULL, ruling_value=NULL, ruling_reason=NULL, ruling_at=NULL, ruling_external_value=NULL WHERE target_type=? AND target_id=? AND field=?").run(type, id, field);
       else {
@@ -278,7 +282,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
         db.prepare('UPDATE pm_external_fields SET ruling_value=?, ruling_reason=?, ruling_at=?, ruling_external_value=external_value WHERE target_type=? AND target_id=? AND field=?').run(JSON.stringify(value), reason, stamp(), type, id, field);
       }
       return event({ projectId: projectOf(type, id), type: '裁定', targetType: type, targetId: id, field, after: externalIsRight ? { 外部值正确: parse(x.external_value) } : { 裁定: value }, summary: reason, by });
-    });
+    }
   }
   // 对外怎么给一个字段（§3 第 4 条）：没登记外部来源就是牛马之家的值；冲突中不返回单一当前值。
   function fieldView(type, id, field) {
@@ -291,25 +295,34 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   }
 
   // ---------- 提交与确认（§6.4、§6.5） ----------
-  function checkItem(projectId, it, i) {
+  // owner=true：常浩在页面上的改动（submitOwner）。和智能体的区别只在白名单：常浩能改 owner 字段、能引用同项目的已有证据、
+  // 能直接写「已确认」档位的证据（核实人由服务端记为常浩）；system 字段、外部权威字段照样不能直接改。
+  function checkItem(projectId, it, i, { owner = false } = {}) {
     const at = `第 ${i + 1} 项`;
+    if (!it || typeof it !== 'object') return `${at}：格式不对`;
     if (!OPS.includes(it.op)) return `${at}：op 只能是 ${OPS.join(' / ')}`;
+    if (owner && it.op === 'suggest') return `${at}：页面上直接用 update，不用 suggest`;
     if (!PM_TYPES[it.type]) return `${at}：没有这类对象 ${it.type}`;
     if (it.evidence !== undefined && !Array.isArray(it.evidence)) return `${at}：evidence 要是数组`;
     for (const ev of it.evidence || []) {
-      if (ev?.id) return `${at}：智能体不能引用已有证据（${ev.id}），请附新的证据记录（按「待验证」）`;
-      const err = evidenceError(ev, { agent: true }); if (err) return `${at}：${err}`;
+      if (ev?.id) {
+        if (!owner) return `${at}：智能体不能引用已有证据（${ev.id}），请附新的证据记录（按「待验证」）`;
+        if (!db.prepare('SELECT 1 FROM pm_evidence WHERE id=? AND project_id=?').get(ev.id, projectId)) return `${at}：这个项目里没有这条证据：${ev.id}`;
+        continue;
+      }
+      const err = evidenceError(ev, { agent: !owner }); if (err) return `${at}：${err}`;
     }
     const hasEvidence = (it.evidence || []).length > 0;
     if (it.op === 'create') {
-      if (it.type === 'project') return `${at}：智能体不能新建项目`;
+      if (it.type === 'project') return `${at}：${owner ? '新建项目不走提交' : '智能体不能新建项目'}`;
       if (!it.values || typeof it.values !== 'object' || Array.isArray(it.values)) return `${at}：create 要给 values`;
       const fields = typeOf(it.type).fields;
-      if (it.type === 'decision' && (it.values.status !== fields.status.agentCreate || !filled(it.values.question))) return `${at}：智能体新建决策要写 status:「待决策」和 question`;
+      if (!owner && it.type === 'decision' && (it.values.status !== fields.status.agentCreate || !filled(it.values.question))) return `${at}：智能体新建决策要写 status:「待决策」和 question`;
       for (const [k, v] of Object.entries(it.values)) {
         const err = fieldError(it.type, k, v) ?? refError(it.type, k, v, projectId); if (err) return `${at}：${err}`;
+        if (fields[k].who === 'system') return `${at}：${it.type}.${k} 不接受提交`;
         if (fields[k].needsEvidence?.includes(v) && !hasEvidence) return `${at}：${it.type}.${k} 为「${v}」必须附证据`;
-        if (fields[k].agentCreate !== undefined && v === fields[k].agentCreate) continue;
+        if (owner || (fields[k].agentCreate !== undefined && v === fields[k].agentCreate)) continue;
         const may = agentMay(it.type, k, v); if (!may.ok) return `${at}：${may.reason}`;
       }
       return null;
@@ -326,6 +339,10 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     }
     const err = fieldError(it.type, it.field, it.value) ?? refError(it.type, it.field, it.value, projectId); if (err) return `${at}：${err}`;
     const isExternal = !!external(it.type, it.id, it.field);
+    if (owner) {
+      if (typeOf(it.type).fields[it.field].who === 'system') return `${at}：${it.type}.${it.field} 不接受提交`;
+      return isExternal ? `${at}：${it.type}.${it.field} 以外部来源为准，在牛马之家只能附证据或处理冲突` : null;
+    }
     if (it.op === 'suggest') {
       if (typeOf(it.type).fields[it.field].who === 'system') return `${at}：${it.type}.${it.field} 不接受提交`;
       return isExternal ? `${at}：${it.type}.${it.field} 以外部来源为准，只能附证据（op=evidence），不能提交新值或建议` : null;
@@ -334,28 +351,64 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     return may.ok ? null : `${at}：${may.reason}${may.suggest ? '（改用 op=suggest）' : ''}`;
   }
 
-  function submit({ agent, projectId, idempotencyKey, items, note, declared }) {
-    if (!agent) throw fail(400, '缺少提交方');
+  // 叶子后代（§6.2）：没有子项、又不是模块的需求。
+  function leavesUnder(id) {
+    const out = [];
+    for (const c of children(id)) { if (children(c.id).length) out.push(...leavesUnder(c.id)); else if (c.level !== '模块') out.push(c); }
+    return out;
+  }
+  // 父级需求改「不做 / 暂缓」：给下面每个叶子补一条跟随项（同一个 op、同一个值，基础版本取现在的），常浩确认时可以逐个取消。
+  // 已经是这个值的叶子、这次提交里本来就单独改了范围状态的叶子不补。
+  function withCascade(items) {
+    const explicit = new Set(items.filter(it => it.type === 'requirement' && it.field === 'scope_status' && it.op !== 'evidence').map(it => it.id));
+    const out = items.map((it, seq) => ({ ...it, seq }));
+    for (const [seq, it] of items.entries()) {
+      if (it.type !== 'requirement' || it.field !== 'scope_status' || !['update', 'suggest'].includes(it.op) || !CASCADE_SCOPES.includes(it.value)) continue;
+      const parent = row('requirement', it.id);
+      for (const leaf of leavesUnder(it.id)) {
+        if (explicit.has(leaf.id) || leaf.scope_status === it.value) continue;
+        explicit.add(leaf.id);
+        out.push({ op: it.op, type: 'requirement', id: leaf.id, field: 'scope_status', value: it.value, baseVersion: leaf.version, reason: `跟随父级「${parent.title}」改为「${it.value}」`, cascadeOf: seq, seq: out.length });
+      }
+    }
+    return out;
+  }
+
+  function record({ agent, origin, projectId, idempotencyKey, items, note, declared }) {
     if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) throw fail(400, '要给 idempotencyKey');
     must('project', projectId);
     if (!Array.isArray(items) || !items.length) throw fail(400, 'items 不能为空');
     const contentHash = hash({ projectId, items, note: note ?? null });
     const existing = db.prepare('SELECT * FROM pm_submissions WHERE idempotency_key=?').get(idempotencyKey);
     if (existing) {
-      if (existing.agent !== agent || existing.content_hash !== contentHash) throw fail(409, '同一个 idempotencyKey 已提交过不同内容', { code: 'PM_IDEMPOTENCY_CONFLICT' });
+      if (existing.agent !== agent || existing.origin !== origin || existing.content_hash !== contentHash) throw fail(409, '同一个 idempotencyKey 已提交过不同内容', { code: 'PM_IDEMPOTENCY_CONFLICT' });
       return submission(existing.id);
     }
-    const errors = items.map((it, i) => checkItem(projectId, it, i)).filter(Boolean);
+    const errors = items.map((it, i) => checkItem(projectId, it, i, { owner: origin === 'page' })).filter(Boolean);
     if (errors.length) throw fail(422, errors.join('；'), { code: 'PM_NOT_ALLOWED', errors });
+    // 常浩在页面上写「已确认」档位的证据：核实人、核实时间由服务端记，不收请求里的。
+    const own = ev => (origin === 'page' && !ev.id && ev.tier === '已确认' ? { ...ev, verifiedBy: OWNER, verifiedAt: stamp() } : ev);
     const id = newId('sub'), at = stamp();
     tx(() => {
-      db.prepare('INSERT INTO pm_submissions (id,project_id,agent,declared,idempotency_key,content_hash,note,submitted_at,state) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(id, projectId, agent, declared ? JSON.stringify(declared) : null, idempotencyKey, contentHash, note ?? null, at, 'pending');
-      items.forEach((it, i) => db.prepare('INSERT INTO pm_submission_items (id,submission_id,seq,op,target_type,target_id,field,base_version,value,evidence,reason,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(newId('itm'), id, i, it.op, it.type, it.id ?? null, it.field ?? null, it.baseVersion ?? null, JSON.stringify(it.op === 'create' ? it.values : it.value ?? null), JSON.stringify(it.evidence || []), it.reason ?? null, 'pending'));
+      db.prepare('INSERT INTO pm_submissions (id,project_id,agent,declared,idempotency_key,content_hash,note,submitted_at,state,origin) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(id, projectId, agent, declared ? JSON.stringify(declared) : null, idempotencyKey, contentHash, note ?? null, at, 'pending', origin);
+      const ids = [];
+      for (const it of withCascade(items)) {
+        ids[it.seq] = newId('itm');
+        db.prepare('INSERT INTO pm_submission_items (id,submission_id,seq,op,target_type,target_id,field,base_version,value,evidence,reason,state,cascade_of) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+          .run(ids[it.seq], id, it.seq, it.op, it.type, it.id ?? null, it.field ?? null, it.baseVersion ?? null, JSON.stringify(it.op === 'create' ? it.values : it.value ?? null), JSON.stringify((it.evidence || []).map(own)), it.reason ?? null, 'pending', it.cascadeOf === undefined ? null : ids[it.cascadeOf]);
+      }
     });
     return submission(id);
   }
+  // 智能体提交（MCP 的 pm_update_submit）：agent 来自凭据。
+  function submit({ agent, projectId, idempotencyKey, items, note, declared }) {
+    if (!filled(agent)) throw fail(400, '缺少提交方');
+    return record({ agent, origin: 'agent', projectId, idempotencyKey, items, note, declared });
+  }
+  // 常浩在页面上的改动：先生成提交当预览，确认走同一个 confirm。idempotencyKey 由页面每次打开预览时生成。
+  const submitOwner = ({ projectId, idempotencyKey, items, note }) => record({ agent: OWNER, origin: 'page', projectId, idempotencyKey, items, note });
+  const submissions = (projectId, { state } = {}) => db.prepare(`SELECT id FROM pm_submissions WHERE project_id=? ${state ? 'AND state=?' : ''} ORDER BY submitted_at DESC, id DESC`).all(...[projectId, ...(state ? [state] : [])]).map(r => submission(r.id));
 
   function submission(id) {
     const s = db.prepare('SELECT * FROM pm_submissions WHERE id=?').get(id); if (!s) throw fail(404, '没有这个提交', { code: 'SUBMISSION_NOT_FOUND' });
@@ -363,11 +416,29 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       const target = it.target_id ? row(it.target_type, it.target_id) : null;
       const stale = it.state === 'pending' && it.op !== 'create' && target && target.version !== it.base_version;
       const value = parse(it.value);
-      return { id: it.id, op: it.op, type: it.target_type, targetId: it.target_id, field: it.field, baseVersion: it.base_version, value, evidence: parse(it.evidence), reason: it.reason,
+      return { id: it.id, op: it.op, type: it.target_type, targetId: it.target_id, field: it.field, baseVersion: it.base_version, value, evidence: parse(it.evidence), reason: it.reason, cascadeOf: it.cascade_of,
         state: stale ? 'stale' : it.state, current: target && it.field ? { value: target[it.field] ?? null, version: target.version } : null, eventId: it.event_id,
         hints: it.state === 'pending' && target && (it.op === 'update' || it.op === 'suggest') ? hints(it.target_type, target, it.field, value) : [] };
     });
-    return { id: s.id, projectId: s.project_id, agent: s.agent, declared: parse(s.declared), note: s.note, submittedAt: s.submitted_at, state: s.state, decidedAt: s.decided_at, items };
+    return { id: s.id, projectId: s.project_id, agent: s.agent, origin: s.origin, declared: parse(s.declared), note: s.note, submittedAt: s.submitted_at, state: s.state, decidedAt: s.decided_at, items };
+  }
+
+  // 确认前给常浩看的预览（#105）：每项的对象名、字段现在的值（外部权威字段给外部值和冲突），每条证据的来源、定位、链接和它证明的值；
+  // 引用的已有证据查出原记录。跟随项标出跟的是哪一项。
+  const label = (type, r) => r && (r.name ?? r.title ?? r.question ?? r.code ?? r.id);
+  function preview(id) {
+    const s = submission(id);
+    const evidenceView = (it, ev) => {
+      const proves = it.op === 'create' || !it.field ? null : { field: it.field, value: it.value };
+      if (!ev.id) return { new: true, sourceSystem: ev.sourceSystem, locator: ev.locator, url: ev.url ?? null, occurredAt: ev.occurredAt ?? null, excerpt: ev.excerpt ?? null, tier: s.origin === 'page' ? ev.tier ?? '待验证' : '待验证', proves };
+      const e = db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(ev.id);
+      return { new: false, id: ev.id, sourceSystem: e?.source_system, locator: parse(e?.locator), url: e?.url ?? null, occurredAt: e?.occurred_at ?? null, excerpt: e?.excerpt ?? null, tier: e?.tier, proves };
+    };
+    return { ...s, items: s.items.map(it => {
+      const target = it.targetId ? row(it.type, it.targetId) : null;
+      return { ...it, targetLabel: label(it.type, target), fieldNow: target && it.field ? { ...fieldView(it.type, it.targetId, it.field), version: target.version } : null,
+        evidence: (it.evidence || []).map(ev => evidenceView(it, ev)) };
+    }) };
   }
 
   // 常浩确认：逐项一个事务，版本对不上的标「过期」不覆盖；任一步失败只回滚这一项。only：只确认这些提交项（默认全部待确认的）。
@@ -378,6 +449,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     if (s.state !== 'pending') throw fail(409, `这个提交已是 ${s.state}`);
     const results = [];
     const mark = (itemId, state, eventId) => db.prepare("UPDATE pm_submission_items SET state=?, decided_at=?, event_id=? WHERE id=? AND state='pending'").run(state, stamp(), eventId ?? null, itemId).changes === 1;
+    const agent = s.origin !== 'page';
+    if (only !== undefined && (!Array.isArray(only) || only.some(x => !s.items.some(it => it.id === x)))) throw fail(400, 'only 要是这个提交里的提交项 ID 列表');
     for (const it of s.items) {
       if (it.state !== 'pending' && it.state !== 'stale') continue;
       if (only && !only.includes(it.id)) continue;
@@ -386,8 +459,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
         outcome = tx(() => {
           if (db.prepare('SELECT state FROM pm_submission_items WHERE id=?').get(it.id).state !== 'pending') return { skipped: true };
           const done = r => { if (!mark(it.id, r.state, r.eventId)) throw fail(409, '这一项已被处理过'); return r; };
+          // 跟随项只在父级那一项已确认时执行：父级还待确认（这次没选）就先不动；父级过期、失败、被拒，跟随项不执行。
+          const parentState = it.cascadeOf && db.prepare('SELECT state FROM pm_submission_items WHERE id=?').get(it.cascadeOf).state;
+          if (parentState === 'pending') return { skipped: true };
+          if (parentState && parentState !== 'confirmed') throw fail(409, '跟随的父级那一项没有确认，这一项不执行');
           if (it.op === 'create') {
-            const created = insert(it.type, s.projectId, it.value, { by, itemId: it.id, evidence: it.evidence || [], agent: true });
+            const created = insert(it.type, s.projectId, it.value, { by, itemId: it.id, evidence: it.evidence || [], agent });
             return done({ state: 'confirmed', createdId: created, eventId: db.prepare("SELECT id FROM pm_events WHERE target_id=? AND type='创建'").get(created).id });
           }
           const target = must(it.type, it.targetId);
@@ -398,14 +475,14 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
             const current = x ? parse(x.external_value) : it.field ? target[it.field] ?? null : null;
             // 附到字段的证据写明了证明的值（提交时必填）：等于确认时的当前值才挂到字段；对象本身的证据挂到对象。
             const supportsCurrent = !it.field || same(it.value, current);
-            const ids = attach(s.projectId, it.evidence, it.type, it.targetId, supportsCurrent ? (it.field ?? '') : null, { agent: true, value: current });
+            const ids = attach(s.projectId, it.evidence, it.type, it.targetId, supportsCurrent ? (it.field ?? '') : null, { agent, value: current });
             if (!supportsCurrent && x) raiseConflict(it.type, it.targetId, it.field, { value: it.value, evidenceId: ids[0] });
             const eventId = event({ projectId: s.projectId, type: '证据', targetType: it.type, targetId: it.targetId, field: it.field, after: { evidence: ids, value: it.value ?? null }, by, itemId: it.id });
             linkAll(ids, eventId);
             return done({ state: 'confirmed', eventId });
           }
           if (external(it.type, it.targetId, it.field)) throw fail(422, `${it.type}.${it.field} 以外部来源为准，不能在牛马之家改`);
-          const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, it.field, { agent: true, value: it.value });
+          const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, it.field, { agent, value: it.value });
           return done({ state: 'confirmed', eventId: apply(it.type, target, it.field, it.value, { by, reason: it.reason, evidenceIds, itemId: it.id }) });
         });
       } catch (error) {
@@ -421,9 +498,13 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     return { submission: submission(id), results };
   }
 
+  // 拒绝：父级那一项被拒，它的跟随项一并拒掉。
   function reject(id, { only } = {}) {
     const s = submission(id); if (s.state !== 'pending') throw fail(409, `这个提交已是 ${s.state}`);
-    for (const it of s.items) if ((it.state === 'pending' || it.state === 'stale') && (!only || only.includes(it.id))) db.prepare("UPDATE pm_submission_items SET state='rejected', decided_at=? WHERE id=?").run(stamp(), it.id);
+    if (only !== undefined && (!Array.isArray(only) || only.some(x => !s.items.some(it => it.id === x)))) throw fail(400, 'only 要是这个提交里的提交项 ID 列表');
+    const picked = new Set(only ?? s.items.map(it => it.id));
+    for (const it of s.items) if (it.cascadeOf && picked.has(it.cascadeOf)) picked.add(it.id);
+    for (const it of s.items) if ((it.state === 'pending' || it.state === 'stale') && picked.has(it.id)) db.prepare("UPDATE pm_submission_items SET state='rejected', decided_at=? WHERE id=? AND state='pending'").run(stamp(), it.id);
     if (!db.prepare("SELECT 1 FROM pm_submission_items WHERE submission_id=? AND state='pending'").get(id)) db.prepare("UPDATE pm_submissions SET state='decided', decided_at=? WHERE id=?").run(stamp(), id);
     return submission(id);
   }
@@ -474,12 +555,61 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   const metricVersions = metricId => db.prepare('SELECT * FROM pm_metric_versions WHERE metric_id=? ORDER BY version_no').all(metricId).map(v => ({ ...v, content: parse(v.content) }));
 
   // 常浩在页面核实一条证据：档位升为「已确认」，记核实人和时间（§6.3）。
-  function verifyEvidence(evidenceId, { by }) {
+  const verifyEvidence = (...a) => tx(() => verify(...a));
+  function verify(evidenceId, { by }) {
     if (!filled(by)) throw fail(400, '核实要写核实人');
+    const e = db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(evidenceId); if (!e) throw fail(404, '没有这条证据');
+    db.prepare("UPDATE pm_evidence SET tier='已确认', verified_by=?, verified_at=? WHERE id=?").run(by, stamp(), evidenceId);
+    return event({ projectId: e.project_id, type: '证据', targetType: 'evidence', targetId: evidenceId, after: { 档位: '已确认' }, by });
+  }
+
+  // 常浩在页面上的三种单步动作（#105）：处理冲突、核实证据、更正事件。先预览，确认时带回预览给的 token；
+  // token 绑定动作内容和对象当前的样子，预览之后有变化就 409，要重新预览。确认人一律是 OWNER。
+  const str = (v, name) => { if (!filled(v)) throw fail(400, `要给 ${name}`); return v; };
+  const ACTIONS = {
+    settle: {
+      keys: ['type', 'id', 'field', 'externalIsRight', 'value', 'reason'],
+      look({ type, id, field, externalIsRight, value, reason }) {
+        typeOf(str(type, 'type')); str(id, 'id'); str(field, 'field');
+        const x = external(type, id, field); if (!x || x.conflict_state === '无') throw fail(409, '这个字段没有待处理的冲突');
+        if (!externalIsRight) { if (!filled(reason)) throw fail(422, '人工裁定要写理由'); const bad = fieldError(type, field, value ?? null); if (bad) throw fail(422, bad); }
+        return { now: fieldView(type, id, field), change: externalIsRight ? { 外部值正确: parse(x.external_value) } : { 裁定: value ?? null, 理由: reason } };
+      },
+      run: a => settle(a.type, a.id, a.field, { externalIsRight: !!a.externalIsRight, value: a.value ?? null, reason: a.reason, by: OWNER }),
+    },
+    verify: {
+      keys: ['evidenceId'],
+      look({ evidenceId }) {
+        const e = db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(str(evidenceId, 'evidenceId')); if (!e) throw fail(404, '没有这条证据');
+        if (e.tier === '已确认') throw fail(409, '这条证据已经是「已确认」');
+        return { now: { ...e, locator: parse(e.locator) }, change: { 档位: '已确认', 核实人: OWNER } };
+      },
+      run: a => verify(a.evidenceId, { by: OWNER }),
+    },
+    correct: {
+      keys: ['eventId', 'summary'],
+      look({ eventId, summary }) {
+        const e = db.prepare('SELECT * FROM pm_events WHERE id=?').get(str(eventId, 'eventId')); if (!e) throw fail(404, '没有这条事件');
+        if (!filled(summary)) throw fail(422, '更正要写明哪里记错了');
+        return { now: { ...e, before: parse(e.before), after: parse(e.after) }, change: { 更正: summary } };
+      },
+      run: a => correct(a.eventId, { summary: a.summary, by: OWNER }),
+    },
+  };
+  const actionOf = kind => { const a = ACTIONS[kind]; if (!a) throw fail(404, `没有这种动作：${kind}`); return a; };
+  // 只认这个动作自己的参数（请求里多写的 by 之类一概不收），按固定顺序算 token。
+  const tokenOf = (kind, args, now) => hash({ kind, args, now });
+  function previewAction(kind, input = {}) {
+    const a = actionOf(kind), args = pick(input, a.keys);
+    const { now, change } = a.look(args);
+    return { kind, args, now, change, token: tokenOf(kind, args, now) };
+  }
+  function confirmAction(kind, { token, ...input } = {}) {
+    const a = actionOf(kind), args = pick(input, a.keys);
     return tx(() => {
-      const e = db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(evidenceId); if (!e) throw fail(404, '没有这条证据');
-      db.prepare("UPDATE pm_evidence SET tier='已确认', verified_by=?, verified_at=? WHERE id=?").run(by, stamp(), evidenceId);
-      return event({ projectId: e.project_id, type: '证据', targetType: 'evidence', targetId: evidenceId, after: { 档位: '已确认' }, by });
+      const { now } = a.look(args);
+      if (token !== tokenOf(kind, args, now)) throw fail(409, '预览之后内容或对象有变化，请重新预览', { code: 'PM_STALE' });
+      return { eventId: a.run(args) };
     });
   }
 
@@ -488,7 +618,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)),
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
-    addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict,
-    submit, submission, confirm, reject, verifyEvidence,
+    addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict, previewAction, confirmAction,
+    submit, submitOwner, submission, submissions, preview, confirm, reject, verifyEvidence,
   };
 }
