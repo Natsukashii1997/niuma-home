@@ -74,6 +74,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   }
 
   function addEvidence(projectId, ev, { agent = false } = {}) {
+    must('project', projectId);
     const err = evidenceError(ev, { agent }); if (err) throw fail(422, err);
     const tier = agent ? '待验证' : ev.tier ?? '待验证';
     const id = newId('evd');

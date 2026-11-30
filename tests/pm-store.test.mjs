@@ -290,6 +290,7 @@ test('证据档位：没有证据按待验证；常浩核实后才是已确认�
   assert.equal(store.assurance('requirement', leaf, 'delivery'), '已确认');
   assert.equal(store.addEvidence(projectId, verified(9)).startsWith('pm-evd-'), true, '带核实人和时间的已确认证据可以直接写（页面、迁移用）');
   assert.throws(() => store.addEvidence(projectId, { ...ev(), excerpt: '字'.repeat(301) }), /300/);
+  assert.throws(() => store.addEvidence('pm-prj-nope', ev()), /没有这个project/, '不能给不存在的项目建证据');
 });
 
 test('证据只支撑它对应的那个值：值变了旧证据不再挂在字段上；创建、附证据、同步的证据都挂到事件；同出处不重复记', t => {
