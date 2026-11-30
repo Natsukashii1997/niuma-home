@@ -33,15 +33,35 @@ function check(list, project) {
   return problems;
 }
 
+// 跨来源对名（企微侧边栏）：飞书功能清单是需求的权威来源；别的来源（功能全景卡片、反馈存档等）里同一个需求换了写法也会再出一条。
+// 名字去掉空白和标点后完全一样的，记 sameAs 指向飞书那条（入库时只作补充证据，不重复建）；字很像但不一样的列成「可能是同一条」请常浩判断。
+// 飞书模块名带编号前缀（「M1 学情分析」），对名时去掉。
+const norm = t => String(t ?? '').replace(/^[A-Z]\d+(?:-\d+)*\s*/, '').replace(/[\s，,。.、（）()「」“”"'：:；;/／+＋·-]/g, '').toLowerCase();
+const grams = t => { const n = norm(t), out = new Set(); for (let i = 0; i < n.length - 1; i++) out.add(n.slice(i, i + 2)); return out; };
+const dice = (a, b) => { const x = grams(a), y = grams(b); if (!x.size || !y.size) return 0; let hit = 0; for (const g of x) if (y.has(g)) hit++; return (2 * hit) / (x.size + y.size); };
+export function linkSameRequirements(items, { threshold = 0.6 } = {}) {
+  const feishu = items.filter(i => i.object === 'requirement' && i.key.startsWith('飞书'));
+  const byTitle = new Map(feishu.map(i => [norm(i.values.title), i.key]));
+  const same = [], possible = [];
+  for (const it of items) {
+    if (it.object !== 'requirement' || it.key.startsWith('飞书')) continue;
+    const hit = byTitle.get(norm(it.values.title));
+    if (hit) { it.sameAs = hit; same.push({ key: it.key, sameAs: hit }); continue; }
+    const candidates = feishu.map(f => ({ key: f.key, title: f.values.title, score: Math.round(dice(it.values.title, f.values.title) * 100) / 100 }))
+      .filter(c => c.score >= threshold).sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1)).slice(0, 3);
+    if (candidates.length) possible.push({ key: it.key, title: it.values.title, candidates });
+  }
+  return { same, possible };
+}
+
 // parts：[{ project, sources, items, conflicts, unknowns, questions?, valueMaps? }]
 export function buildPreview(parts) {
-  const projects = parts.map(p => ({
-    project: p.project,
-    sources: p.sources,
-    items: [...p.items].sort(byKey),
-    conflicts: p.conflicts || [], unknowns: p.unknowns || [], questions: p.questions || [], valueMaps: p.valueMaps || {},
-    problems: check(p, p.project),
-  }));
+  const projects = parts.map(p => {
+    const items = [...p.items].map(i => ({ ...i })).sort(byKey);
+    return { project: p.project, sources: p.sources, items, matches: linkSameRequirements(items),
+      conflicts: p.conflicts || [], unknowns: p.unknowns || [], questions: p.questions || [], valueMaps: p.valueMaps || {},
+      problems: check(p, p.project) };
+  });
   return { note: '迁移预览：只出报告，不入库，不建提交；入库在门 B 由常浩在页面确认', projects };
 }
 
@@ -55,9 +75,12 @@ const sourceOf = it => {
 export function renderReport(preview, { generatedAt }) {
   const out = [`# 项目回填 · 迁移预览与差异报告`, '', `生成时间：${generatedAt}。${preview.note}。`, ''];
   const total = preview.projects.reduce((n, p) => n + p.items.length, 0);
-  out.push('## 总数', '', '| 项目 | 新增条目 | 按对象 | 冲突 | 未知 | 要常浩定的规则 | 格式问题 |', '|---|---|---|---|---|---|---|');
-  for (const p of preview.projects) out.push(`| ${p.project} | ${p.items.length} | ${fmtCounts(countBy(p.items, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.length + (Object.keys(p.valueMaps).length ? 1 : 0)} | ${p.problems.length} |`);
-  out.push('', `合计 ${total} 条，全部是新增（牛马之家里两个项目还没有任何记录）。档位：${fmtCounts(countBy(preview.projects.flatMap(p => p.items), i => i.tier))}。`, '');
+  out.push('## 总数', '', '| 项目 | 条目 | 其中新增 | 和飞书对上的需求 | 可能是同一条 | 按对象（新增） | 冲突 | 未知 | 要常浩定的规则 | 格式问题 |', '|---|---|---|---|---|---|---|---|---|---|');
+  for (const p of preview.projects) {
+    const fresh = p.items.filter(i => !i.sameAs);
+    out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
+  }
+  out.push('', `合计 ${total} 条。牛马之家里两个项目还没有任何记录，没对上飞书的都算新增；对上的只作同一需求的补充证据。档位：${fmtCounts(countBy(preview.projects.flatMap(p => p.items), i => i.tier))}。`, '');
   for (const p of preview.projects) {
     out.push(`## ${p.project}`, '', '### 逐来源', '', '| 来源 | 读到的版本 / 截至 | 读取 | 条目（按对象） |', '|---|---|---|---|');
     const items = countBy(p.items, sourceOf);
@@ -68,10 +91,14 @@ export function renderReport(preview, { generatedAt }) {
     const listed = new Set(p.sources.flatMap(s => [s.name, s.path && path.basename(s.path)]));
     const extra = Object.keys(items).filter(k => !listed.has(k));
     if (extra.length) out.push('', `另有条目的证据指向：${extra.map(k => `${k}（${items[k]}）`).join('、')}。`);
-    if (p.questions.length || Object.keys(p.valueMaps).length) {
+    if (p.questions.length || Object.keys(p.valueMaps).length || p.matches.possible.length) {
       out.push('', '### 要常浩定的映射规则', '');
       for (const q of p.questions) {
         out.push(`- **${q.about}**`, `  - 涉及：${q.affected.join('；')}`, `  - 选项：${q.options.map((o, i) => `${i + 1}. ${o}`).join('；')}`, `  - 推荐：${q.recommendation}`);
+      }
+      if (p.matches.possible.length) {
+        out.push(`- **${p.matches.possible.length} 条需求和飞书功能清单的某条名字很像但不完全一样**，是不是同一条要常浩判断（推荐：逐条看，是同一条就并到飞书那条，不重复建）：`);
+        for (const m of p.matches.possible) out.push(`  - 「${m.title}」（${m.key}）≈ ${m.candidates.map(c => `「${c.title}」${c.score}`).join('、')}`);
       }
       if (Object.keys(p.valueMaps).length) out.push(`- **推断出来的取值对应**（预览里先按这样映射，确认或改掉再入库）：${Object.entries(p.valueMaps).map(([k, n]) => `${k}（${n} 条）`).join('；')}`);
     }

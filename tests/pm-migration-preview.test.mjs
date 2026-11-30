@@ -121,3 +121,22 @@ test('合成预览：查对象类型、字段取值、证据定位、档位、�
   assert.match(md, /推荐：补「基础版」叶子/);
   assert.equal(renderReport(preview, { generatedAt: '2026-11-30T10:00:00Z' }), md);
 });
+
+test('跨来源对名：别的来源里和飞书功能清单同名的需求记 sameAs（去掉编号前缀、空白和标点），很像的列成「可能是同一条」，不算新增', async () => {
+  const { linkSameRequirements } = await import('../scripts/pm-migration-preview.mjs');
+  const items = [
+    { key: '飞书功能清单:t:模块:M1 学情分析', object: 'requirement', values: { title: 'M1 学情分析' } },
+    { key: '飞书功能清单:t:r1', object: 'requirement', values: { title: '学员画像侧边栏展示' } },
+    { key: 'a', object: 'requirement', values: { title: '学情分析' } },
+    { key: 'b', object: 'requirement', values: { title: '学员画像在侧边栏展示' } },
+    { key: 'c', object: 'requirement', values: { title: '班主任排课' } },
+    { key: 'd', object: 'task', values: { title: '学情分析' } },
+  ];
+  const { same, possible } = linkSameRequirements(items);
+  assert.deepEqual(same, [{ key: 'a', sameAs: '飞书功能清单:t:模块:M1 学情分析' }]);
+  assert.deepEqual(possible.map(p => [p.key, p.candidates[0].key]), [['b', '飞书功能清单:t:r1']]);
+  assert.equal(items.find(i => i.key === 'd').sameAs, undefined, '只对需求');
+  const md = renderReport(buildPreview([{ project: '企微侧边栏', sources: [], items, conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 企微侧边栏 \| 6 \| 5 \| 1 \| 1 \|/);
+  assert.match(md, /「学员画像在侧边栏展示」（b）≈ 「学员画像侧边栏展示」/);
+});
