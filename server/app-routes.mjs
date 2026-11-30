@@ -15,17 +15,20 @@ import { routes as brandRoutes } from './routes/brand.mjs';
 import { routes as campaignRoutes } from './routes/v3-marketing.mjs';
 import { routes as selftalkRoutes } from './routes/selftalk.mjs';
 import { routes as referenceRoutes } from './routes/references.mjs';
+import { pmRoutes } from './routes/pm.mjs';
 import { createProjectService } from './projects.mjs';
 import { createMentorService } from './mentor.mjs';
 import { createMentorPathService } from './mentor-path.mjs';
 import { createKnowledgeTreeService } from './knowledge-tree.mjs';
+import { createPmStore } from './pm-store.mjs';
 import { createTodoReader } from './home-todo.mjs';
 import { createVoiceReader } from './voice.mjs';
 import { recordSource } from './source-status.mjs';
 
-// 项目、带教、培养路径、知识库四个服务：页面路由、首页待办和智能体工具共用。
+// 项目、带教、培养路径、知识库、项目状态中心五个服务：页面路由、首页待办和智能体工具共用。
 export function createProjectServices(db, options = {}) {
-  return { projects: createProjectService(db, options.projects), mentor: createMentorService(db, options.mentor), mentorPath: createMentorPathService(db, options.mentorPath), kb: createKnowledgeTreeService(db, { staleWhileRevalidate: true, ...options.kb }) };
+  return { projects: createProjectService(db, options.projects), mentor: createMentorService(db, options.mentor), mentorPath: createMentorPathService(db, options.mentorPath), kb: createKnowledgeTreeService(db, { staleWhileRevalidate: true, ...options.kb }),
+    pm: createPmStore(db, options.pm) };
 }
 
 // 页面用的 /api/v3/* 接口，外加首页、日报周报、日历、设置的老接口（/api/reports、/api/calendar、/api/settings）。
@@ -40,6 +43,7 @@ export function pageRoutes(db, reportOptions, calendarOptions, options = {}) {
     ...userRoutes(userServices),                                 // 策略页：时间线、月度用户策略 v1 / v2、时间线裁定
     ...deliveryRoutes(db),                                       // 首页交付月四环节
     ...projectRoutes(projectServices),                           // 项目页
+    ...pmRoutes(projectServices),                                // 项目状态中心 #/pm（门 A～C 不进侧栏，规划 §7）
     ...mentorRoutes(projectServices),                            // 带教页
     ...kbRoutes(projectServices),                                // 飞书知识库页、Chrome 收藏插件
     ...agentRoutes(db, { ...projectServices, userStrategy: userServices.userStrategy, strategy: userServices.strategy }), // 外部 AI 经 workdesk MCP 进来（不是页面上的「Agent」页）

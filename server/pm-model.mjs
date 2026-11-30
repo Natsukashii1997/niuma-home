@@ -6,6 +6,8 @@
 //   system 只由服务端写（版本、时间、汇总），谁都不能提交。
 // leaf: true 的字段只存在需求树的叶子上（§6.2 需求树父子规则）。
 
+// 页面上的确认人、核实人一律由服务端记为常浩（只有他本人用这个工作台），不收请求里写的（#109 审查 NMP109-SCOPE-01）。
+export const OWNER = '常浩';
 export const PROJECT_KINDS = ['功能型', '指标型', '混合'];
 export const TIERS = ['已确认', '待验证', '未知'];
 

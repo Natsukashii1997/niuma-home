@@ -33,6 +33,10 @@ for (const url of ['/api/images/%FF', '/api/images/%', 'http://[invalid']) {
       assert.deepEqual(await request('/api/v3/no-such-route'), { status: 501, body: { error: '未实现，见 docs/tasks/V3-接口清单.md', task: 'V3-接口清单' } });
       assert.equal((await request('/api/v3/internal-voice/status')).status, 200);
       assert.equal((await request('/api/no-such-route', 'https://outside.invalid')).status, 403);
+      // 项目状态中心页面接口（#105）也经真实入口的来源校验：同源放行，外站 403
+      assert.equal((await request('/api/v3/pm/projects')).status, 200);
+      assert.equal((await request('/api/v3/pm/projects', 'http://127.0.0.1:5280')).status, 200);
+      assert.equal((await request('/api/v3/pm/projects', 'https://outside.invalid')).status, 403);
       assert.equal((await request('/api/images/not-present')).status, 404);
       console.log('400; follow-up 404; process alive');
     `;
