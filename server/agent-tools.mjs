@@ -72,7 +72,7 @@ export const AGENT_TOOLS = {
     },
   },
   pm_update_submit: {
-    description: '向项目提交待确认的更新。只建「待确认」提交，不改正式数据；常浩在牛马之家页面看过后逐项确认才生效。items 每项：{ op: create | update | evidence | suggest, type, id?, field?, baseVersion?（快照里对象的 version）, value? | values?（create）, evidence?: [{ sourceSystem, locator, url?, occurredAt?, excerpt? }], reason? }。只能由常浩本人定的字段（健康度、阶段、决策改已决定、验收改已验收、指标定稿等）用 op=suggest 交建议；以外部来源为准的字段只能 op=evidence 附证据（要写 value：它证明的值）；新建决策只能是 status「待决策」并写 question。证据一律按「待验证」，不能引用已有证据。同一 idempotencyKey 同内容返回同一个提交，内容不同 409；白名单外 422 并逐项列原因（errors）。父级需求范围状态改「不做 / 暂缓」时，服务端会给下面的叶子补跟随项。',
+    description: '向项目提交待确认的更新。只建「待确认」提交，不改正式数据；常浩在牛马之家页面看过后逐项确认才生效。items 每项：{ op: create | update | evidence | suggest, type, id?, field?, baseVersion?（快照里对象的 version）, value? | values?（create 时给全部字段；update / suggest 想一项改几个字段时用 values 代替 field + value，同一事务一起生效）, evidence?: [{ sourceSystem, locator, url?, occurredAt?, excerpt? }], reason? }。只能由常浩本人定的字段（健康度、阶段、决策改已决定、验收改已验收、指标定稿等）用 op=suggest 交建议；以外部来源为准的字段只能 op=evidence 附证据（要写 value：它证明的值）；新建决策只能是 status「待决策」并写 question；建议把决策改「已决定」要在同一项的 values 里带上 decision 和 basis。证据一律按「待验证」，不能引用已有证据。同一 idempotencyKey 同内容返回同一个提交，内容不同 409；白名单外 422 并逐项列原因（errors）。父级需求范围状态改「不做 / 暂缓」时，服务端会给下面的叶子补跟随项。',
     inputSchema: { type: 'object', properties: {
       projectId: { type: 'string' }, idempotencyKey: { type: 'string' }, items: { type: 'array', items: { type: 'object' }, minItems: 1 },
       note: { type: 'string' }, declared: { type: 'object', description: '自报执行方、模型、skill 版本，只作声明' } },
