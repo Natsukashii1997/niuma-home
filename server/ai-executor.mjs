@@ -35,8 +35,8 @@ export const FIXED_FEATURES = [
 export const OPENINGS = [{
   id: 'workdesk-mcp', name: 'workdesk MCP', access: 'MCP 开放',
   who: '持凭据的外部 agent（每个 agent 一个凭据，按工具授权）',
-  read: '管培生名单与提问、项目列表、月度策略、策略事实底稿、提交状态',
-  write: '只能新建「待确认」的月度策略提交；确认和拒绝只在策略页',
+  read: '管培生名单与提问、管培项目列表、月度策略、策略事实底稿、提交状态；项目状态中心的项目列表、项目快照、推进事件（不含证据摘录）',
+  write: '只能新建「待确认」的提交：月度策略（确认和拒绝只在策略页）、项目状态中心的更新（确认和拒绝只在项目状态中心页面）',
   off: '撤销凭据：node scripts/agent-token.mjs revoke <agent>（WORKDESK_DATA_DIR 指向正式数据目录）',
 }];
 
