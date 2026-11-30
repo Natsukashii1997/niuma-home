@@ -73,7 +73,14 @@ export function importPart(pm, part, { verifiedAt, by } = {}) {
       if (!ids.has(k)) { broken.add(it.key); problems.push({ at: at(it), problem: `引用 ${name} 的「${k}」${failed.has(k) ? '没建成' : '不在这次入库范围里'}` }); }
     }
   }
+  // 和飞书对上的条目（sameAs）不重复建，但它的证据是同一需求的补充证据，挂到飞书那条上（#117 审查 NMP117-P1-01）。
   let events = 0;
+  for (const it of items.filter(i => i.sameAs)) {
+    const target = ids.get(it.sameAs);
+    if (!target) { problems.push({ at: at(it), problem: `补充证据没挂上：对上的「${it.sameAs}」没建成` }); continue; }
+    try { pm.attachEvidence(it.object, target, evidence(it), { by, occurredAt: when(it), summary: `补充证据：${it.values?.title ?? it.key}（来自 ${it.key}）` }); events++; }
+    catch (e) { if (!e.status) throw e; problems.push({ at: at(it), problem: `补充证据没挂上：${e.message}` }); }
+  }
   for (const it of items.filter(i => i.object === 'event' && !broken.has(i.key))) {
     const target = Object.entries(it.resolved || {}).flatMap(([name, v]) => [].concat(v).filter(Boolean).map(k => [REF_TARGET[name], ids.get(eff(k))])).find(([t, id]) => t && id);
     try { pm.addEvent(projectId, { type: it.values.type, summary: it.values.summary, occurredAt: when(it), by, evidence: evidence(it), ...(target && { targetType: target[0], targetId: target[1] }) }); events++; }

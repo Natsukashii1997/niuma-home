@@ -127,4 +127,47 @@ test('入库整批一个事务：中途出意外整批不留；单条建不成�
   });
   const [p] = pm.projects();
   assert.deepEqual(pm.project(p.id).requirements.map(r => r.title), ['留下']);
+  // 事务深度在业务出错后复原：之后的嵌套调用照常走保存点，外层照常提交（NMP117-P2-01）。
+  pm.transaction(() => pm.transaction(() => pm.createDirect('requirement', p.id, { level: '模块', title: '之后' })));
+  assert.deepEqual(pm.project(p.id).requirements.map(r => r.title), ['留下', '之后']);
+});
+
+// #117 审查 NMP117-P1-01 / P1-02：和飞书对上的条目证据挂到飞书那条（几个来源互不覆盖）；「基础版」叶子带飞书外部字段入库。
+test('入库：对上飞书的条目不重复建、证据挂到飞书那条且几条都在；基础版叶子承接父级自带的开发状态和上线日期；事件挂别的项目对象被拦', async t => {
+  const fs = rec => ({ sourceSystem: '飞书多维表格', locator: { appToken: 'app', tableId: 'tblF', recordId: rec, revision: 299 } });
+  const preview = buildPreview([{ project: '企微侧边栏', sources: [], conflicts: [], unknowns: [], items: [
+    { key: '飞书功能清单:tblF:模块:M1 学情分析', object: 'requirement', values: { level: '模块', title: 'M1 学情分析' }, evidence: fs('recA'), tier: '待验证' },
+    { key: '飞书功能清单:tblF:recA', object: 'requirement', values: { level: '功能点', title: '学情分析' }, refs: { parent: '飞书功能清单:tblF:模块:M1 学情分析' }, evidence: fs('recA'), tier: '待验证' },
+    { key: '飞书功能清单:tblF:recA:基础版', object: 'requirement', values: { level: '小需求', title: '学情分析（基础版）', acceptance: '未验收' }, refs: { parent: '飞书功能清单:tblF:recA' }, evidence: fs('recA'), tier: '待验证',
+      external: { dev_status: { raw: '已上线', value: '已上线' }, launch_date: { raw: '2026-10-27', value: '2026-10-27' } } },
+    { key: '卡片.json#$.a[0]', object: 'requirement', values: { level: '功能点', title: '学情分析' }, evidence: okEv('/x/卡片.json', { excerpt: '卡片里写的' }), tier: '已确认' },
+    { key: '档案.md#3', object: 'requirement', values: { level: '功能点', title: '学情 分析' }, evidence: okEv('/x/档案.md', { excerpt: '档案里写的' }), tier: '待验证' },
+  ] }]);
+  assert.deepEqual(preview.projects[0].items.filter(i => i.sameAs).map(i => i.key).sort(), ['卡片.json#$.a[0]', '档案.md#3']);
+  const { pm, call, db } = await setup(t, { preview });
+  const s = (await call('GET', '/api/v3/pm/import')).body;
+  const r = await call('POST', '/api/v3/pm/import/confirm', { token: s.token });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.results[0].problems, []);
+  const [p] = pm.projects();
+  const [feat] = pm.project(p.id).requirements[0].children;
+  assert.equal(feat.title, '学情分析');
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pm_requirements WHERE level='功能点'").get().n, 1, '对上的不重复建');
+  const src = pm.evidenceOf('requirement', feat.id);
+  assert.ok(src.some(e => e.excerpt === '卡片里写的' && e.tier === '已确认' && e.verifiedBy === '常浩'));
+  assert.ok(src.some(e => e.excerpt === '档案里写的' && e.tier === '待验证'));
+  assert.ok(src.some(e => e.sourceSystem === '飞书多维表格'), '飞书自己的证据还在');
+  assert.equal(feat.assurance, '已确认', '补充证据里有已确认的，飞书那条的档位跟着升');
+  assert.equal(pm.events(p.id).filter(e => e.type === '证据' && e.target_id === feat.id).length, 2);
+  const [base] = feat.children;
+  assert.equal(base.title, '学情分析（基础版）');
+  assert.equal(base.leaf, true);
+  assert.equal(base.dev_status.value, '已上线');
+  assert.notEqual(base.dev_status.authority, 'niuma', '开发状态以飞书为准');
+  assert.equal(base.launch_date.value, '2026-10-27');
+  assert.equal(base.acceptance, '未验收');
+  assert.equal(feat.rollup.label, '已上线');
+  // 事件挂的对象必须属于同一项目（NMP117-P2-02）
+  const other = pm.createDirect('project', null, { name: '别的项目' });
+  assert.throws(() => pm.addEvent(other, { type: '回填', summary: 'x', targetType: 'requirement', targetId: feat.id }), /不属于这个项目/);
 });

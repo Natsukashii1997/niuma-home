@@ -77,12 +77,18 @@ export function rollupLabel(children) {
 export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${prefix}-${randomBytes(6).toString('hex')}` } = {}) {
   const stamp = () => new Date(now()).toISOString();
   // 可嵌套：外层开事务，里层用保存点。门 B 入库把整批放在一个外层事务里（失败整批不留），单条建不成只退回那一条的保存点。
+  // depth 只在这里加减一次：fn 出错和提交本身出错各走各的回滚，不会重复递减（#117 审查 NMP117-P2-01）。
   let depth = 0;
   const tx = fn => {
     const sp = depth ? `pm_sp${depth}` : null;
-    db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE'); depth++;
-    try { const r = fn(); depth--; db.exec(sp ? `RELEASE ${sp}` : 'COMMIT'); return r; }
-    catch (e) { depth--; db.exec(sp ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK'); throw e; }
+    const undo = () => { try { db.exec(sp ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK'); } catch { /* 原错误更要紧 */ } };
+    db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
+    depth++;
+    let r;
+    try { r = fn(); } catch (e) { depth--; undo(); throw e; }
+    depth--;
+    try { db.exec(sp ? `RELEASE ${sp}` : 'COMMIT'); } catch (e) { undo(); throw e; }
+    return r;
   };
 
   const row = (type, id) => decodeRow(type, db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE id=?`).get(id));
@@ -842,9 +848,19 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     // 迁移回填历史事件（门 B）：事件本身和它的证据在同一事务里写；不改任何对象。
     addEvent: (projectId, { type, summary, occurredAt, targetType, targetId, by, evidence = [] }) => tx(() => {
       must('project', projectId);
-      if (targetType) must(targetType, targetId);
+      // 事件挂的对象必须属于同一项目（#117 审查 NMP117-P2-02）。
+      if (targetType && projectOf(targetType, targetId) !== projectId) throw fail(422, `事件挂的${targetType}不属于这个项目`);
       const eventId = event({ projectId, type, summary, occurredAt, targetType, targetId, by });
       linkAll(attach(projectId, evidence, 'event', eventId, null), eventId);
+      return eventId;
+    }),
+    // 给已有对象补挂证据（门 B：别的来源里和飞书对上的同一条需求，证据挂到飞书那条上，不重复建；#117 审查 NMP117-P1-01）。
+    // 证据挂到对象本身，另记一条「证据」事件挂同一批证据；每条证据都是新记录，几个来源互不覆盖。
+    attachEvidence: (type, id, evidence, { by, summary, occurredAt } = {}) => tx(() => {
+      const pid = projectOf(type, id);
+      if (!Array.isArray(evidence) || !evidence.length) throw fail(422, '要附至少一条证据');
+      const eventId = event({ projectId: pid, type: '证据', targetType: type, targetId: id, summary, occurredAt, by });
+      linkAll(attach(pid, evidence, type, id, ''), eventId);
       return eventId;
     }),
     transaction: fn => tx(fn),
