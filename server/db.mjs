@@ -333,11 +333,12 @@ const SCHEMA = `
     origin TEXT NOT NULL DEFAULT 'agent'
   );
   -- 提交项：op 为 create / update / evidence / suggest；base_version 是提交时看到的版本，确认时不等就标 stale，不覆盖。
-  -- cascade_of：父级需求改「不做 / 暂缓」时，服务端给下面每个叶子补的跟随项，指向父级那一项（§6.2，#105）。
+  -- cascade_of：父级需求改「不做 / 暂缓」时，服务端给下面每个叶子补的跟随项，指向父级那一项（§6.2，#105）；
+  -- guard：父级那一项记下当时的整棵子树（后代 ID），确认时子树变了就按过期处理。
   CREATE TABLE IF NOT EXISTS pm_submission_items (
     id TEXT PRIMARY KEY, submission_id TEXT NOT NULL REFERENCES pm_submissions(id), seq INTEGER NOT NULL, op TEXT NOT NULL,
     target_type TEXT NOT NULL, target_id TEXT, field TEXT, base_version INTEGER, value TEXT, evidence TEXT NOT NULL DEFAULT '[]',
-    reason TEXT, state TEXT NOT NULL, decided_at TEXT, event_id TEXT, cascade_of TEXT
+    reason TEXT, state TEXT NOT NULL, decided_at TEXT, event_id TEXT, cascade_of TEXT, guard TEXT
   );
 
   -- V3：本地业务记录；外部原件只读，用户确认后保存本地版本。
@@ -388,11 +389,12 @@ export function openDb(dir = dataDir) {
     }
     const submissionColumns = new Set(db.prepare("PRAGMA table_info(strategy_submissions)").all().map((column) => column.name));
     if (!submissionColumns.has("reject_reason")) db.exec("ALTER TABLE strategy_submissions ADD COLUMN reject_reason TEXT"); // 拒绝时常浩写的一句原因（#30）
-    // 项目状态中心 #105 补的两列（#109 合并时还没有；正式库那时还没建 pm_* 表，这里只补开发库）
+    // 项目状态中心 #105 补的三列（#109 合并时还没有；正式库那时还没建 pm_* 表，这里只补开发库）
     const pmSubmission = new Set(db.prepare("PRAGMA table_info(pm_submissions)").all().map((column) => column.name));
     if (!pmSubmission.has("origin")) db.exec("ALTER TABLE pm_submissions ADD COLUMN origin TEXT NOT NULL DEFAULT 'agent'");
     const pmItem = new Set(db.prepare("PRAGMA table_info(pm_submission_items)").all().map((column) => column.name));
     if (!pmItem.has("cascade_of")) db.exec("ALTER TABLE pm_submission_items ADD COLUMN cascade_of TEXT");
+    if (!pmItem.has("guard")) db.exec("ALTER TABLE pm_submission_items ADD COLUMN guard TEXT");
     db.exec("COMMIT");
   } catch (error) { db.exec("ROLLBACK"); db.close(); throw error; }
   seed(db);

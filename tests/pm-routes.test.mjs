@@ -203,3 +203,141 @@ test('单步动作：处理冲突、核实证据、更正事件先预览给 toke
   assert.equal((await call('POST', '/api/v3/pm/actions/nope/preview', {})).status, 404);
   assert.equal((await call('POST', '/api/v3/pm/actions/verify/preview', {})).status, 400);
 });
+
+// ---------- #110 第 1 轮审查返修的回归测试（编号见 PR） ----------
+const page = (call, projectId, items, extra = {}) => call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items, ...extra }).then(r => r.body);
+const confirmAll = (call, sub, body = {}) => call('POST', `/api/v3/pm/submissions/${sub.id}/confirm`, body).then(r => r.body);
+
+test('NMP110-P1-01：决策改「已决定」必须同一项里带决定内容和依据；缺一样整项失败、什么都不写；决策人记常浩', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const d = pm.createDirect('decision', projectId, { status: '待决策', question: '排课要不要做' });
+  const only = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'decision', id: d, field: 'status', value: '已决定', baseVersion: 1 }]));
+  assert.equal(only.results[0].state, 'failed');
+  assert.match(only.results[0].error, /决定内容（decision）和依据（basis）/);
+  const half = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'decision', id: d, values: { status: '已决定', decision: '做' }, baseVersion: 1 }]));
+  assert.equal(half.results[0].state, 'failed');
+  assert.deepEqual([pm.get('decision', d).status, pm.get('decision', d).decision], ['待决策', null], '整项回滚，决定内容也没写进去');
+  const full = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'decision', id: d, values: { status: '已决定', decision: '做，放 V1.2', basis: '11-29 会上定' }, baseVersion: 1 }]));
+  assert.equal(full.results[0].state, 'confirmed');
+  const row = pm.get('decision', d);
+  assert.deepEqual([row.status, row.decision, row.basis, row.decided_by], ['已决定', '做，放 V1.2', '11-29 会上定', '常浩']);
+  assert.equal((await confirmAll(call, await page(call, projectId, [{ op: 'create', type: 'decision', values: { status: '已决定', question: 'Q' } }]))).results[0].state, 'failed');
+  const made = await confirmAll(call, await page(call, projectId, [{ op: 'create', type: 'decision', values: { status: '已决定', question: 'Q', decision: 'A', basis: 'B' } }]));
+  assert.equal(pm.get('decision', made.results[0].createdId).decided_by, '常浩');
+  // 智能体只交状态建议：常浩确认时同样拦住
+  const d2 = pm.createDirect('decision', projectId, { status: '待决策', question: 'Q2' });
+  const s = pm.submit({ agent: 'agumon', projectId, idempotencyKey: `k${++key}`, items: [{ op: 'suggest', type: 'decision', id: d2, field: 'status', value: '已决定', baseVersion: 1 }] });
+  assert.equal((await confirmAll(call, s)).results[0].state, 'failed');
+  assert.equal((await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [{ op: 'update', type: 'decision', id: d2, field: 'status', value: '已决定', values: { decision: 'x' }, baseVersion: 1 }] })).status, 422);
+});
+
+const tree = pm => (projectId) => {
+  const mod = pm.createDirect('requirement', projectId, { level: '模块', title: 'M' });
+  const f = pm.createDirect('requirement', projectId, { level: '功能点', title: 'F', parent_id: mod });
+  const l = pm.createDirect('requirement', projectId, { level: '小需求', title: 'L', parent_id: f });
+  return { mod, f, l };
+};
+
+test('NMP110-P1-02：同一份提交里在跟随的子树下新建需求要写明范围状态；预览后子树变了，父级那一项按过期处理、跟随项不执行', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod, f, l } = tree(pm)(projectId);
+  const bad = await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [
+    { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 },
+    { op: 'create', type: 'requirement', values: { level: '小需求', title: 'L2', parent_id: f } }] });
+  assert.equal(bad.status, 422);
+  assert.match(bad.body.error, /要写明 scope_status/);
+  assert.equal((await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [
+    { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 },
+    { op: 'create', type: 'requirement', values: { level: '小需求', title: 'L2', parent_id: f, scope_status: '不做' } }] })).status, 200);
+  const pv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+  assert.deepEqual(pv.items.map(i => i.targetId), [mod, l]);
+  // 预览之后另一份提交在 F 下加了个叶子：M 的版本没变，但子树变了
+  pm.confirm(pm.submitOwner({ projectId, idempotencyKey: `k${++key}`, items: [{ op: 'create', type: 'requirement', values: { level: '小需求', title: 'L3', parent_id: f } }] }).id, { by: '常浩' });
+  const r = await confirmAll(call, pv);
+  assert.deepEqual(r.results.map(x => x.state), ['stale', 'failed']);
+  assert.equal(pm.get('requirement', mod).scope_status, null);
+  assert.equal(pm.get('requirement', l).scope_status, null);
+});
+
+test('NMP110-P2-01 / P2-02：父级范围状态没变就不补跟随项；上下两级同时改，叶子跟最近一级，和提交项顺序无关', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod, f, l } = tree(pm)(projectId);
+  for (const order of [0, 1]) {
+    const items = [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: pm.get('requirement', mod).version },
+      { op: 'update', type: 'requirement', id: f, field: 'scope_status', value: '暂缓', baseVersion: pm.get('requirement', f).version }];
+    const pv = await page(call, projectId, order ? items.reverse() : items);
+    const follow = pv.items.find(i => i.targetId === l);
+    assert.equal(follow.value, '暂缓', `顺序 ${order}：L 跟最近的 F`);
+    assert.equal(follow.cascadeOf, pv.items.find(i => i.targetId === f).id);
+    await call('POST', `/api/v3/pm/submissions/${pv.id}/reject`, {});
+  }
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]));
+  assert.equal(pm.get('requirement', l).scope_status, '不做');
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: l, field: 'scope_status', value: '确认要做', baseVersion: pm.get('requirement', l).version }]));
+  const again = await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: pm.get('requirement', mod).version }]);
+  assert.deepEqual(again.items.map(i => i.targetId), [mod], '父级已经是「不做」，不再覆盖叶子后来的单独修改');
+});
+
+test('NMP110-P2-07：只确认了父级、之后拒父级：父级已确认不连带拒叶子，叶子仍待确认', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod } = tree(pm)(projectId);
+  const pv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '暂缓', baseVersion: 1 }]);
+  await confirmAll(call, pv, { only: [pv.items[0].id] });
+  const rj = (await call('POST', `/api/v3/pm/submissions/${pv.id}/reject`, { only: [pv.items[0].id] })).body;
+  assert.deepEqual(rj.items.map(i => i.state), ['confirmed', 'pending']);
+});
+
+test('NMP110-P2-04：页面交「已确认」证据不用带核实人和时间；核实时间是确认那一刻，不是预览时', async t => {
+  const { db, pm, call, projectId } = await setup(t);
+  const m = pm.createDirect('milestone', projectId, { name: 'V1.6', acceptance: '待验收' });
+  const pv = await page(call, projectId, [{ op: 'update', type: 'milestone', id: m, field: 'acceptance', value: '已验收', baseVersion: 1, evidence: [{ sourceSystem: '常浩私聊', locator: { messageId: 'om_ok' }, tier: '已确认' }] }]);
+  assert.equal(pv.items[0].evidence[0].tier, '已确认');
+  assert.equal(pv.items[0].evidence[0].verifiedBy, undefined);
+  const before = new Date().toISOString();
+  const r = await confirmAll(call, pv);
+  assert.equal(r.results[0].state, 'confirmed');
+  const e = db.prepare('SELECT tier, verified_by, verified_at FROM pm_evidence WHERE locator=?').get(JSON.stringify({ messageId: 'om_ok' }));
+  assert.equal(e.verified_by, '常浩');
+  assert.ok(e.verified_at > pv.submittedAt, '核实时间晚于预览生成时间');
+  assert.ok(before);
+});
+
+test('NMP110-P2-03 / P2-05 / P2-06：更正重复确认 409；冲突裁定的预览展开两边证据，证据档位变了 token 失效；引用字段的裁定查同项目', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const [first] = pm.events(projectId);
+  const cp = (await call('POST', '/api/v3/pm/actions/correct/preview', { eventId: first.id, summary: '项目名记错了' })).body;
+  assert.equal((await call('POST', '/api/v3/pm/actions/correct/confirm', { eventId: first.id, summary: '项目名记错了', token: cp.token })).status, 200);
+  assert.equal((await call('POST', '/api/v3/pm/actions/correct/confirm', { eventId: first.id, summary: '项目名记错了', token: cp.token })).status, 409);
+  assert.equal(pm.events(projectId).filter(e => e.corrects_event_id === first.id).length, 1);
+  // 冲突证据档位变了
+  const leaf = pm.createDirect('requirement', projectId, { level: '功能点', title: '录单' });
+  pm.registerExternal('requirement', leaf, 'dev_status', pm.addSource(projectId, { kind: '飞书多维表格', locator: { tableId: 't' }, fields: ['dev_status'] }));
+  pm.syncExternal('requirement', leaf, 'dev_status', { value: '开发中', evidence: { sourceSystem: '飞书多维表格', locator: { appToken: 'a', tableId: 't', recordId: 'r', revision: 1 } } });
+  const claim = pm.addEvidence(projectId, { sourceSystem: '飞书消息', locator: { messageId: 'om_c' }, excerpt: '开发说上线了' });
+  pm.raiseConflict('requirement', leaf, 'dev_status', { value: '已上线', evidenceId: claim });
+  const args = { type: 'requirement', id: leaf, field: 'dev_status', value: '已上线', reason: '开发确认' };
+  const sp = (await call('POST', '/api/v3/pm/actions/settle/preview', args)).body;
+  assert.deepEqual([sp.now.conflictEvidence.excerpt, sp.now.conflictEvidence.tier, sp.now.externalEvidence.locator.recordId], ['开发说上线了', '待验证', 'r']);
+  pm.verifyEvidence(claim, { by: '常浩' });
+  assert.equal((await call('POST', '/api/v3/pm/actions/settle/confirm', { ...args, token: sp.token })).status, 409);
+  // 核实证据的预览给出它挂在哪
+  const vp = (await call('POST', '/api/v3/pm/actions/verify/preview', { evidenceId: pm.fieldView('requirement', leaf, 'dev_status').externalEvidenceId })).body;
+  assert.deepEqual(vp.now.links.find(l => l.targetType === 'requirement'), { targetType: 'requirement', targetId: leaf, field: 'dev_status', proves: '开发中' });
+  // 引用字段的裁定：指向别的项目的阶段 422
+  const mine = pm.createDirect('phase', projectId, { name: '内测', seq: 1 });
+  const other = pm.createDirect('phase', pm.createDirect('project', null, { name: '别的' }), { name: '外项目阶段', seq: 1 });
+  const ms = pm.createDirect('milestone', projectId, { name: 'X' });
+  pm.registerExternal('milestone', ms, 'phase_id', pm.addSource(projectId, { kind: '飞书多维表格', locator: { tableId: 't2' }, fields: ['phase_id'] }));
+  pm.syncExternal('milestone', ms, 'phase_id', { value: mine, evidence: { sourceSystem: '飞书多维表格', locator: { appToken: 'a', tableId: 't2', recordId: 'r2', revision: 1 } } });
+  pm.raiseConflict('milestone', ms, 'phase_id', { value: mine + 'x', evidenceId: pm.addEvidence(projectId, { sourceSystem: '飞书消息', locator: { messageId: 'om_p' } }) });
+  const ref = await call('POST', '/api/v3/pm/actions/settle/preview', { type: 'milestone', id: ms, field: 'phase_id', value: other, reason: '裁定' });
+  assert.equal(ref.status, 422);
+  assert.match(ref.body.error, /不在这个项目里/);
+});
+
+test('NMP110-P3-01：system 字段不接受附证据', async t => {
+  const { call, projectId } = await setup(t);
+  const r = await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [{ op: 'evidence', type: 'project', id: projectId, field: 'data_as_of', value: 'x', baseVersion: 1, evidence: [ev(1)] }] });
+  assert.equal(r.status, 422);
+  assert.match(r.body.error, /由服务端维护/);
+});
