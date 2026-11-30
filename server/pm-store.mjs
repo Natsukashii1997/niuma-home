@@ -372,7 +372,36 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
 
   // 常浩确认：逐项一个事务，版本对不上的标「过期」不覆盖；任一步失败只回滚这一项。only：只确认这些提交项（默认全部待确认的）。
   // 每项进事务后重读状态，状态只从 pending 改走（条件更新），重复确认不会重复执行、也不会把已确认改回去。
-  function confirm(id, { by, only } = {}) {
+  // 父级需求改「不做 / 暂缓」时，下面的叶子逐项问跟不跟（§6.2，#109 审查 SCOPE-03）。返回 [{ id, title, scope_status }]。
+  function scopeLeaves(type, targetId, field, value) {
+    if (type !== 'requirement' || field !== 'scope_status' || !['不做', '暂缓'].includes(value) || !children(targetId).length) return [];
+    const out = [], walk = id => { for (const c of children(id)) { if (children(c.id).length || c.level === '模块') walk(c.id); else out.push({ id: c.id, title: c.title, scope_status: c.scope_status ?? null }); } };
+    walk(targetId); return out;
+  }
+  // 确认前的预览：每项带字段当前怎么给（含外部来源、冲突）、每条证据的出处和它证明的值、提示、父级跟随的叶子清单。
+  function preview(id) {
+    const s = submission(id);
+    return { ...s, items: s.items.map(it => {
+      const target = it.targetId ? row(it.type, it.targetId) : null;
+      const proves = it.op === 'evidence' ? it.value : it.op === 'create' ? null : it.value;
+      return { ...it,
+        currentView: target && it.field ? fieldView(it.type, it.targetId, it.field) : null,
+        evidence: (it.evidence || []).map(ev => ({ sourceSystem: ev.sourceSystem, locator: ev.locator, url: ev.url ?? null, occurredAt: ev.occurredAt ?? null, excerpt: ev.excerpt ?? null, proves: it.field ? proves : null })),
+        follow: it.state === 'pending' && (it.op === 'update' || it.op === 'suggest') ? scopeLeaves(it.type, it.targetId, it.field, it.value) : [] };
+    }) };
+  }
+  function submissions(projectId, { state } = {}) {
+    must('project', projectId);
+    return db.prepare(`SELECT id FROM pm_submissions WHERE project_id=? ${state ? 'AND state=?' : ''} ORDER BY submitted_at DESC, id`).all(...[projectId, ...(state ? [state] : [])]).map(r => submission(r.id));
+  }
+  // 页面看一个对象：每个字段怎么给（含外部来源与冲突）和档位（§6.3）。
+  function object(type, id) {
+    const r = must(type, id);
+    return { ...r, fields: Object.fromEntries(Object.keys(typeOf(type).fields).map(f => [f, { view: fieldView(type, id, f), assurance: assurance(type, id, f) }])), assurance: assurance(type, id, '') };
+  }
+
+  // follow：{ 提交项 ID: [跟随的叶子 ID] }，只用于父级改「不做 / 暂缓」那几项；没写的项默认全部叶子跟随，写了空数组就是都不跟。
+  function confirm(id, { by, only, follow = {} } = {}) {
     if (!by) throw fail(400, '确认要写确认人');
     const s = submission(id);
     if (s.state !== 'pending') throw fail(409, `这个提交已是 ${s.state}`);
@@ -406,7 +435,17 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
           }
           if (external(it.type, it.targetId, it.field)) throw fail(422, `${it.type}.${it.field} 以外部来源为准，不能在牛马之家改`);
           const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, it.field, { agent: true, value: it.value });
-          return done({ state: 'confirmed', eventId: apply(it.type, target, it.field, it.value, { by, reason: it.reason, evidenceIds, itemId: it.id }) });
+          const leaves = scopeLeaves(it.type, it.targetId, it.field, it.value);
+          const eventId = apply(it.type, target, it.field, it.value, { by, reason: it.reason, evidenceIds, itemId: it.id });
+          // 父级改「不做 / 暂缓」：常浩选了跟随的叶子在同一个事务里一起改，每个叶子一条事件；之后叶子各自独立。
+          const chosen = follow[it.id] ?? leaves.map(l => l.id);
+          if (!Array.isArray(chosen)) throw fail(422, 'follow 要是叶子 ID 数组');
+          for (const leafId of chosen) {
+            if (!leaves.some(l => l.id === leafId)) throw fail(422, `${leafId} 不是「${target.title}」下面的叶子`);
+            const leaf = must('requirement', leafId);
+            if (leaf.scope_status !== it.value) apply('requirement', leaf, 'scope_status', it.value, { by, reason: `跟随父级「${target.title}」`, itemId: it.id });
+          }
+          return done({ state: 'confirmed', eventId, followed: chosen });
         });
       } catch (error) {
         if (!error.status) throw error;
@@ -489,6 +528,6 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict,
-    submit, submission, confirm, reject, verifyEvidence,
+    submit, submission, submissions, preview, object, confirm, reject, verifyEvidence,
   };
 }

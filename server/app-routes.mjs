@@ -8,6 +8,8 @@ import { workspaceRoutes } from './routes/workspace.mjs';
 import { createUserServices, userRoutes } from './routes/user.mjs';
 import { deliveryRoutes } from './routes/delivery.mjs';
 import { projectRoutes } from './routes/projects.mjs';
+import { pmRoutes } from './routes/pm.mjs';
+import { createPmStore } from './pm-store.mjs';
 import { mentorRoutes } from './routes/mentor.mjs';
 import { kbRoutes } from './routes/kb.mjs';
 import { agentRoutes } from './routes/agent.mjs';
@@ -40,6 +42,7 @@ export function pageRoutes(db, reportOptions, calendarOptions, options = {}) {
     ...userRoutes(userServices),                                 // 策略页：时间线、月度用户策略 v1 / v2、时间线裁定
     ...deliveryRoutes(db),                                       // 首页交付月四环节
     ...projectRoutes(projectServices),                           // 项目页
+    ...pmRoutes(createPmStore(db)),                              // 项目状态中心（新项目页 #/pm，门 A2 #105）
     ...mentorRoutes(projectServices),                            // 带教页
     ...kbRoutes(projectServices),                                // 飞书知识库页、Chrome 收藏插件
     ...agentRoutes(db, { ...projectServices, userStrategy: userServices.userStrategy, strategy: userServices.strategy }), // 外部 AI 经 workdesk MCP 进来（不是页面上的「Agent」页）
