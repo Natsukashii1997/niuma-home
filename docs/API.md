@@ -24,12 +24,16 @@
 | `mentor_trainees` | 无 | `{ today, trainees: [{ name, role, log, logCount, latestLog, unanswered, path: { plan, start, end, day, days, pass, reviewer, lines: [{ name, stages: [{ id, title, from, to, status, late?, review?, passRule?, record }] }] } | null }] }` |
 | `mentor_questions` | `name`，`since?`（YYYY-MM-DD） | `{ name, log, logs: [{ date, title, src }], items: [{ id, kind, text, date, log, src, reply: { text, state, at } | null }] }`；查无此人 `404` |
 | `project_list` | 无 | `[{ id, name, status, phase, completion, tasks: { total, done }, nodes: [{ title, phase, owner, done, start, due, doneAt, overdue, gate, milestone, deliverables }] }]` |
+| `pm_project_list` | 无 | 项目状态中心的项目（`pm-` 开头，和 `project_list` 不混用）：`[{ id, name, kind, status, health, phase: { id, name } \| null, dataAsOf, version, pendingDecisions, openRisks, conflicts, pendingSubmissions }]` |
+| `pm_project_get` | `projectId` | 项目快照（规划 §6.6，智能体出项目内容先取它）：`{ readAt, dataAsOf, sources: [{ id, kind, locator, fields, lastSyncAt }], project, phases, milestones, requirements, tasks, metrics, metricChecks, decisions, pendingDecisions, risks, conflicts, pendingSubmissions, recentEvents }`。每个对象带 `version`（提交时作 `baseVersion`）和 `tiers`（每个有值字段的档位）；以外部来源为准的字段换成 `{ value \| external, externalEvidence, conflict?, ruling?, lastSyncAt }`，冲突中不给 `value`；需求树父级只有 `rollup`，不带叶子字段；`conflicts` 列出全部冲突中的字段。证据只给 `{ id, sourceSystem, locator, url, tier, occurredAt }`，不给摘录。没有这个项目 `404` |
+| `pm_events` | `projectId`，`since?`、`targetType?` + `targetId?`、`limit?`（1～200，默认 50） | 按发生时间排序的最后 `limit` 条事件，每条带 `evidence`（同上，不含摘录）；`targetType`、`targetId` 要一起给 |
+| `pm_update_submit` | `projectId`、`idempotencyKey`、`items`，`note?`、`declared?` | 只建待确认提交（服务层 `submit`，提交方取凭据的 agent）：`{ id, projectId, state: "pending", agent, submittedAt, items: [{ id, op, type, targetId, field, state, cascadeOf, hints? }] }`；提交项格式和白名单见「项目状态中心 · 数据形状」；白名单外 `422 PM_NOT_ALLOWED`（带 `errors`），同键不同内容 `409 PM_IDEMPOTENCY_CONFLICT` |
 | `strategy_month` | `month`（YYYY-MM） | 同 `GET /api/v3/user-strategy?month=`；未准备返回 `{ month, status: "未准备" }` |
 | `strategy_facts` | `month` | 月度用户策略 v2 的事实底稿：`{ month, schemaVersion, inputFingerprint, baseRevision, rules: { versions, sources, barriers }, coverage, evidence, windows, anomalies, bizcard, revision }`；`evidence` 只列与目标月相关的事件。快照缺原格信息 `409 TIMELINE_RESYNC` |
 | `strategy_submit` | `month`、`document`、`idempotencyKey`、`inputFingerprint`、`baseRevision?`、`declared?` | 只创建待确认 submission：`{ id, month, state: "pending", agent, declared, baseRevision, submittedAt, warnings, stale }`；同键同内容返回原 submission（`repeated: true`），同键不同内容 `409 IDEMPOTENCY_CONFLICT`，校验不过 `422 STRATEGY_INVALID`（不保存） |
 | `strategy_submission` | `id` 或 `idempotencyKey`（二选一） | `{ id, month, state, agent, declared, baseRevision, submittedAt, decidedAt, decidedFrom, rejectReason }`；按 `idempotencyKey` 查只查当前凭据对应 agent 自己的提交（不跨 agent），用于提交结果不明又没拿到 id 时；查不到 `404 SUBMISSION_NOT_FOUND`（没有这次提交）；两个都没给、都给或为空 `400`（#41） |
 
-数据与页面同源（同一组服务、同一份缓存），不另外读飞书。唯一的写入工具是 `strategy_submit`，只能创建待确认的 submission；确认与拒绝不是智能体工具。
+数据与页面同源（同一组服务、同一份缓存），不另外读飞书。写入工具只有 `strategy_submit` 和 `pm_update_submit`，都只能创建待确认的提交；确认、拒绝、核实证据、处理冲突都不是智能体工具（2026-11-30 #106 加 `pm_*` 四个）。`project_list` 的描述改成「管培实践项目（只读，过渡期保留）」，返回不变。
 
 ## 月度用户策略 v2（批 1，2026-11-08，docs/策略规则/）
 
@@ -517,7 +521,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 
 ## 项目状态中心 · 数据形状（2026-11-30，#104，门 A1；按规划 v13 简化版）
 
-「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*` 见下一节（#105），MCP 工具 `pm_*`（#106）另节补。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
+「项目」板块重构的底座（规划 `docs/项目板块重构-行动规划-2026-11-29.md` §3、§6）。本节只写数据形状与服务层规则；页面接口 `/api/v3/pm/*` 见下一节（#105），MCP 工具 `pm_*` 见上面「智能体接入」的工具表（#106）。字段与取值的唯一出处是 `server/pm-model.mjs`，表结构在 `server/db.mjs` 的 `pm_*` 表，服务层是 `server/pm-store.mjs`。
 
 - **对象**：project、phase、milestone、requirement（需求树，`parent_id`；工作线是文本字段 `workstream`）、task（可选关联一个 `requirement_id` 或一个 `milestone_id`，两个不能都填）、metric（`pm_metric_versions` 版本、`pm_metric_checks` 对账）、decision、risk。v13 不建交付物、任务多对多、工作线、按项目授权四张表。ID 一律 `pm-<前缀>-<12 位十六进制>`，不和旧项目 ID 混用。每个可改的行带 `version`，每次确认 +1。
 - **谁能改**（`pm-model.mjs` 的 `who`）：`agent` 智能体可提交（待确认）；`owner` 只能常浩定，智能体只能交 `op=suggest`；`system` 只由服务端写。外部权威字段（登记在 `pm_external_fields`，如侧边栏的开发状态、上线日期）不接受新值也不接受建议，只接受附证据（`op=evidence`）。智能体新建决策必须带 `status:'待决策'` 和 `question`。不在白名单的提交回 422，`code=PM_NOT_ALLOWED`，`errors` 逐项列原因。

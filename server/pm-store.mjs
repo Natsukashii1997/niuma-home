@@ -643,6 +643,66 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   const projects = () => db.prepare('SELECT * FROM pm_projects ORDER BY created_at, id').all().map(r => decodeRow('project', r));
   const metricVersions = metricId => db.prepare('SELECT * FROM pm_metric_versions WHERE metric_id=? ORDER BY version_no').all(metricId).map(v => ({ ...v, content: parse(v.content) }));
 
+  // ---------- 给智能体的视图（#106，规划 §6.5「字段级读取」、§6.6 快照） ----------
+  // 证据只给来源、定位、链接、档位和时间，不给摘录原文。
+  const evidenceRef = e => e && { id: e.id, sourceSystem: e.source_system, locator: parse(e.locator), url: e.url, tier: e.tier, occurredAt: e.occurred_at };
+  const evidenceById = id => (id ? evidenceRef(db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(id)) : null);
+  const eventEvidence = eventId => db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type='event' AND l.target_id=? AND l.field=''").all(eventId).map(evidenceRef);
+  // 一个对象给智能体的样子：除 project_id、时间戳外的列原样给；登记了外部来源的字段换成 fieldView（冲突中不给单一值）；
+  // tiers 给每个有值字段的档位（没有支撑当前值的证据就是「待验证」）。
+  function agentRow(type, r) {
+    const { project_id, created_at, updated_at, ...rest } = r;
+    const out = { ...rest }, tiers = {};
+    for (const [field, f] of Object.entries(typeOf(type).fields)) {
+      if (f.who === 'system') continue;
+      if (external(type, r.id, field)) { const v = fieldView(type, r.id, field); out[field] = { ...v, externalEvidence: evidenceById(v.externalEvidenceId), ...(v.conflict && { conflict: { ...v.conflict, evidence: evidenceById(v.conflict.evidenceId) } }) }; }
+      if (r[field] != null || external(type, r.id, field)) tiers[field] = assurance(type, r.id, field);
+    }
+    return { ...out, tiers };
+  }
+  const listOf = (type, projectId, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(projectId).map(r => agentRow(type, decodeRow(type, r)));
+  function agentTree(projectId) {
+    const byId = new Map(listOf('requirement', projectId).map(r => [r.id, r]));
+    const attach = nodes => nodes.map(n => {
+      const r = byId.get(n.id);
+      return n.leaf ? { ...r, leaf: true } : { ...Object.fromEntries(Object.entries(r).filter(([k]) => !['dev_status', 'launch_date', 'delivery', 'acceptance'].includes(k))), tiers: Object.fromEntries(Object.entries(r.tiers).filter(([k]) => !['dev_status', 'launch_date', 'delivery', 'acceptance'].includes(k))), leaf: false, rollup: n.rollup, children: attach(n.children) };
+    });
+    return attach(requirementTree(projectId));
+  }
+  const conflictsOf = projectId => db.prepare("SELECT x.* FROM pm_external_fields x JOIN pm_sources s ON s.id=x.source_id WHERE s.project_id=? AND x.conflict_state<>'无' ORDER BY x.target_type, x.target_id, x.field").all(projectId)
+    .map(x => { const v = fieldView(x.target_type, x.target_id, x.field); return { type: x.target_type, id: x.target_id, label: label(x.target_type, row(x.target_type, x.target_id)), field: x.field, external: v.external, conflict: { state: v.conflict.state, claimed: v.conflict.claimed, evidence: evidenceById(v.conflict.evidenceId) }, ruling: v.ruling }; });
+  const sourcesOf = projectId => db.prepare('SELECT * FROM pm_sources WHERE project_id=? ORDER BY created_at, id').all(projectId).map(src => ({ id: src.id, kind: src.kind, locator: parse(src.locator), fields: parse(src.fields), lastSyncAt: src.last_sync_at }));
+  function agentEvents(projectId, { since, targetType, targetId, limit = 50 } = {}) {
+    const all = events(projectId, targetType ? { targetType, targetId } : {}).filter(e => !since || e.occurred_at >= since);
+    return all.slice(-limit).map(({ project_id, ...e }) => ({ ...e, evidence: eventEvidence(e.id) }));
+  }
+  // 项目快照（§6.6）：智能体出项目内容一律先取这一份；冲突字段给两边和裁定，不给单一值；每个字段带档位。
+  function snapshot(projectId) {
+    const p = decodeRow('project', must('project', projectId));
+    const phase = p.phase_id ? row('phase', p.phase_id) : null;
+    const decisions = listOf('decision', projectId);
+    return {
+      readAt: stamp(), dataAsOf: p.data_as_of, sources: sourcesOf(projectId),
+      project: { ...agentRow('project', p), phase: phase && { id: phase.id, name: phase.name, status: phase.status } },
+      phases: listOf('phase', projectId, 'seq, id'), milestones: listOf('milestone', projectId, 'plan_date, id'),
+      requirements: agentTree(projectId), tasks: listOf('task', projectId),
+      metrics: listOf('metric', projectId, 'code, id'), metricChecks: listOf('metric_check', projectId),
+      decisions, pendingDecisions: decisions.filter(d => d.status === '待决策'), risks: listOf('risk', projectId),
+      conflicts: conflictsOf(projectId),
+      pendingSubmissions: db.prepare("SELECT COUNT(*) AS n FROM pm_submissions WHERE project_id=? AND state='pending'").get(projectId).n,
+      recentEvents: agentEvents(projectId, { limit: 20 }),
+    };
+  }
+  const projectSummaries = () => projects().map(p => {
+    const phase = p.phase_id ? row('phase', p.phase_id) : null;
+    const count = sql => db.prepare(sql).get(p.id).n;
+    return { id: p.id, name: p.name, kind: p.kind, status: p.status, health: p.health, phase: phase && { id: phase.id, name: phase.name }, dataAsOf: p.data_as_of, version: p.version,
+      pendingDecisions: count("SELECT COUNT(*) AS n FROM pm_decisions WHERE project_id=? AND status='待决策'"),
+      openRisks: count("SELECT COUNT(*) AS n FROM pm_risks WHERE project_id=? AND (status IS NULL OR status<>'已解除')"),
+      conflicts: conflictsOf(p.id).length,
+      pendingSubmissions: count("SELECT COUNT(*) AS n FROM pm_submissions WHERE project_id=? AND state='pending'") };
+  });
+
   // 常浩在页面核实一条证据：档位升为「已确认」，记核实人和时间（§6.3）。
   const verifyEvidence = (...a) => tx(() => verify(...a));
   function verify(evidenceId, { by }) {
@@ -726,5 +786,6 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict, previewAction, confirmAction,
     submit, submitOwner, submission, submissions, preview, confirm, reject, verifyEvidence,
+    snapshot, projectSummaries, agentEvents,
   };
 }
