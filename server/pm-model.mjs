@@ -55,7 +55,8 @@ export const PM_TYPES = {
     status: oneOf(['草稿', '评审中', '已定稿', '已废弃'], 'agent', { ownerValues: ['已定稿', '已废弃'] }),
   } },
   metric_check: { table: 'pm_metric_checks', prefix: 'chk', parent: 'project', fields: {
-    metric_id: ref('metric'), metric_version_id: text(), period: text(), // metric_version_id 必须是 metric_id 的某个版本，服务层查 sides: json(), diff: text(), tolerance: text(),
+    // metric_version_id 必须是 metric_id 的某个版本，服务层查。sides：对照双方及各自数据版本、取值 [{ side, dataVersion, value }]
+    metric_id: ref('metric'), metric_version_id: text(), period: text(), sides: json(), diff: text(), tolerance: text(),
     conclusion: oneOf(['一致', '有差异待解释', '差异已解释', '不通过'], 'agent', { needsEvidence: ['一致', '有差异待解释', '差异已解释', '不通过'] }),
     explanation: text(),
   } },
