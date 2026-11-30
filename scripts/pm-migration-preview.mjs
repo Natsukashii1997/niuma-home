@@ -198,25 +198,41 @@ const fmtCounts = c => Object.entries(c).sort().map(([k, n]) => `${k} ${n}`).joi
 // 归属来源（NMP112-P2-02）：每条条目、冲突、未知恰好落进一个统计桶。飞书条目按自然键前缀；其余按对上的最长路径片段归，
 // 最长的并列归「归属不明确」，一个都对不上归「跨来源或没写来源」。冲突、未知写了 source 的，source 是登记过的来源名就用，
 // 不是就把它当文字再比一遍，不会因为名字对不上而从统计里消失。
+// 内部按来源序号归属、按唯一的显示名出行（#114，NMP112-P2-07）：两个来源同名时显示名后面附路径区分，不会出两行相同统计；
+// 标记要整段对上，前后不能紧挨着字母、数字、_ -（前面也不能是 .），sales/summary.md 不会命中 old-sales/summary.md；
+// 目录标记（以 / 结尾）后面照常跟文件名。
 const OTHER = '（跨来源或没写来源）', AMBIGUOUS = '（归属不明确）';
 function attribution(sources) {
   // 清单里来源的「路径」常是描述（「progress/2026-11-18、2026-11-24；drafts/…」），拆出里面的路径和文件名逐个比。
   const pieces = t => String(t ?? '').split(/[、；;，,\s（）()]+/).filter(x => /[/.]/.test(x) && x.length > 3);
   // 每个来源的标记：路径、拆出来的路径片段和文件名。条目文字里对上的标记取最长的那段比：最长的只属于一个来源才归它，
   // 并列最长的算「归属不明确」——这样完整路径自然优先于文件名，公共前缀（如 /Users/…/Application）也不会把所有来源都拉进来。
-  const marks = sources.map(s => ({ name: s.name, marks: [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean).flatMap(m => [m, path.basename(m)]).filter(m => m.length > 3))] }));
+  const count = countBy(sources, s => s.name);
+  const labels = sources.map((s, i) => (count[s.name] > 1 ? `${s.name}（${s.path ?? `第 ${i + 1} 个`}）` : s.name));
+  const marks = sources.map((s, i) => ({ name: labels[i], marks: [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean).flatMap(m => [m, path.basename(m)]).filter(m => m.length > 3))] }));
   const find = raw => {
     const text = String(raw);
-    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => text.includes(x)).map(x => x.length)) })).filter(m => m.len > 0);
+    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => hit(text, x)).map(x => x.length)) })).filter(m => m.len > 0);
     if (!best.length) return OTHER;
     const top = Math.max(...best.map(m => m.len)), winners = [...new Set(best.filter(m => m.len === top).map(m => m.name))];
     return winners.length === 1 ? winners[0] : AMBIGUOUS;
   };
-  const names = new Set(sources.map(s => s.name));
+  // 只认唯一的来源名；重名的名字分不出是哪个，当文字再比。
+  const names = new Set(sources.filter(s => count[s.name] === 1).map(s => s.name));
   return {
+    rows: labels, sourceOf: label => sources[labels.indexOf(label)],
     item: it => (it.key.startsWith('飞书') && names.has(it.key.split(':')[0]) ? it.key.split(':')[0] : find(`${it.evidence?.locator?.path ?? ''} ${it.key}`)),
     note: x => (x.source && names.has(x.source) ? x.source : find(JSON.stringify(x))),
   };
+}
+// text 里有没有整段的 mark：前后不紧挨着属于路径名的字符。
+function hit(text, mark) {
+  for (let i = text.indexOf(mark); i >= 0; i = text.indexOf(mark, i + 1)) {
+    const before = text[i - 1] ?? '', after = text[i + mark.length] ?? '';
+    // 以 / 开头的标记本身就从分隔处起，以 / 结尾的是目录，后面本来就跟着文件名，这两头不查。
+    if ((mark.startsWith('/') || !/[\p{L}\p{N}_.-]/u.test(before)) && (mark.endsWith('/') || !/[\p{L}\p{N}_-]/u.test(after))) return true;
+  }
+  return false;
 }
 
 export function renderReport(preview, { generatedAt }) {
@@ -225,16 +241,16 @@ export function renderReport(preview, { generatedAt }) {
   out.push('## 总数', '', '| 项目 | 条目 | 其中新增 | 和飞书对上的需求 | 可能是同一条 | 按对象（新增） | 冲突 | 未知 | 要常浩定的规则 | 格式与入库问题 |', '|---|---|---|---|---|---|---|---|---|---|');
   for (const p of preview.projects) {
     const fresh = p.items.filter(i => !i.sameAs);
-    out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
+    out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.filter(q => !q.decided).length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
   }
   out.push('', `合计 ${total} 条。牛马之家里两个项目还没有任何记录，没对上飞书的都算新增；对上的只作同一需求的补充证据。档位：${fmtCounts(countBy(preview.projects.flatMap(p => p.items), i => i.tier))}。`, '');
   for (const p of preview.projects) {
     const a = attribution(p.sources);
     out.push(`## ${p.project}`, '', '### 逐来源', '', '| 来源 | 读到的版本 / 截至 | 读取 | 原始读取 | 映射出的条目（按对象） | 冲突 | 未知 |', '|---|---|---|---|---|---|---|');
     const itemsBy = countBy(p.items, a.item), conflictsBy = countBy(p.conflicts, a.note), unknownsBy = countBy(p.unknowns, a.note);
-    const rows = [...p.sources.map(s => s.name), ...[AMBIGUOUS, OTHER].filter(b => itemsBy[b] || conflictsBy[b] || unknownsBy[b])];
+    const rows = [...a.rows, ...[AMBIGUOUS, OTHER].filter(b => itemsBy[b] || conflictsBy[b] || unknownsBy[b])];
     for (const name of rows) {
-      const s = p.sources.find(x => x.name === name) || {};
+      const s = a.sourceOf(name) || {};
       const mine = p.items.filter(i => a.item(i) === name);
       out.push(`| ${name} | ${s.version ?? '—'} | ${s.read ?? '—'} | ${s.rowCount ?? s.itemCount ?? '—'} | ${mine.length ? `${mine.length}：${fmtCounts(countBy(mine, i => i.object))}` : '0'} | ${conflictsBy[name] || 0} | ${unknownsBy[name] || 0} |`);
     }

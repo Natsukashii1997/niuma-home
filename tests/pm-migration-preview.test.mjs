@@ -288,3 +288,28 @@ test('NMP112-P2-02（续）：同名文件按完整路径区分，分不出的�
   assert.match(md, /\| 班主任总结 \| v \| 完整 \| — \| 1：event 1 \| 1 \| 0 \|/);
   assert.match(md, /\| （归属不明确） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
 });
+
+test('#114 NMP112-P2-07：两个来源同名时各出一行、按路径区分，不重复统计；路径要整段对上，不命中更长路径里的一截', () => {
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v', read: '完整' }, { name: '总结', path: 'class/summary.md', version: 'v', read: '完整' }];
+  const ev = (key, file) => ({ key, object: 'event', values: { type: '回填', summary: key }, evidence: okEv(file), tier: '待验证' });
+  const items = [ev('a#1', '/root/sales/summary.md'), ev('b#1', '/root/class/summary.md'), ev('b#2', '/root/class/summary.md'), ev('c#1', '/root/old-sales/summary.mdx')];
+  const conflicts = [{ source: '总结', about: '同名来源', sides: [{ value: 'x', key: 'class/summary.md#1' }, { value: 'y', key: 'z' }] }];
+  const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结（sales\/summary\.md） \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(md, /\| 总结（class\/summary\.md） \| v \| 完整 \| — \| 2：event 2 \| 1 \| 0 \|/, '重名的 source 当文字再比，按路径归到对的那行');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/, 'old-sales/summary.mdx 不算 sales/summary.md');
+  assert.equal((md.match(/^\| 总结/gm) || []).length, 2);
+  // 来源登记成目录（以 / 结尾，真实清单多是这样）：目录下的文件照常归它
+  const dirMd = renderReport(buildPreview([{ project: '试', sources: [{ name: '进度卡片', path: '/root/sidebar/progress/、/root/sidebar/drafts/', version: 'v', read: '完整' }, { name: '群导出', path: '/root/sidebar/progress-1127/', version: 'v', read: '完整' }],
+    items: [ev('p#1', '/root/sidebar/progress/2026-11-18.json'), ev('g#1', '/root/sidebar/progress-1127/group-sales.md')], conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(dirMd, /\| 进度卡片 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(dirMd, /\| 群导出 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+});
+
+test('#114 NMP112-P2-08：已定的规则不计入总表「要常浩定的规则」，详情照旧标「已定」', () => {
+  const sources = [{ name: '清单', path: 'a/list.md', version: 'v', read: '完整' }];
+  const q = (about, decided) => ({ about, affected: ['x'], options: ['甲', '乙'], recommendation: '甲', ...(decided && { decided }) });
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts: [], unknowns: [], questions: [q('父级自带状态', '常浩 2026-11-30 定'), q('还没定的')] }]), { generatedAt: 'x' });
+  assert.match(md, /^\| 试 \| 0 \| 0 \| 0 \| 0 \| 无 \| 0 \| 0 \| 1 \| 0 \|$/m);
+  assert.match(md, /\*\*已定\*\*：常浩 2026-11-30 定/);
+});
