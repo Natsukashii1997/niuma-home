@@ -258,7 +258,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // 证据所指的值与外部原始值相反：生成冲突（§3 第 1 条）。必须有证据；新冲突不继承上一次的裁定。
   function raiseConflict(type, id, field, { value, evidenceId }) {
     const x = external(type, id, field); if (!x) throw fail(404, '这个字段没有登记外部来源');
-    if (!evidenceId || !db.prepare('SELECT 1 FROM pm_evidence WHERE id=?').get(evidenceId)) throw fail(422, '生成冲突要有证据');
+    if (!evidenceId || !db.prepare('SELECT 1 FROM pm_evidence WHERE id=? AND project_id=?').get(evidenceId, projectOf(type, id))) throw fail(422, '生成冲突要有这个项目里的证据');
     const bad = fieldError(type, field, value); if (bad) throw fail(422, bad);
     if (same(parse(x.external_value), value)) return { state: x.conflict_state };
     db.prepare("UPDATE pm_external_fields SET conflict_state='冲突中', conflict_value=?, conflict_evidence_id=?, ruling_value=NULL, ruling_reason=NULL, ruling_at=NULL, ruling_external_value=NULL WHERE target_type=? AND target_id=? AND field=?")
@@ -485,8 +485,6 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   return {
     projects, project, get: row, requirementTree, metricVersions, events, correct, assurance, fieldView,
     addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)),
-    // 页面手工挂证据：挂到字段时不写值就记为字段当前值。
-    linkEvidence: (evidenceId, type, id, field, value) => link(evidenceId, type, id, field, field && value === undefined ? JSON.parse(currentJson(type, id, field)) : value),
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict,

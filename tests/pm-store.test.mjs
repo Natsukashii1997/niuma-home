@@ -250,7 +250,7 @@ test('外部权威字段：冲突中不给单一当前值；与裁定或冲突�
   const leaf2 = store.createDirect('requirement', projectId, { level: '小需求', title: '排课' });
   store.registerExternal('requirement', leaf2, 'dev_status', src);
   store.syncExternal('requirement', leaf2, 'dev_status', { value: '开发中', evidence: table(2) });
-  assert.throws(() => store.raiseConflict('requirement', leaf2, 'dev_status', { value: '已上线' }), /要有证据/);
+  assert.throws(() => store.raiseConflict('requirement', leaf2, 'dev_status', { value: '已上线' }), /要有这个项目里的证据/);
   store.raiseConflict('requirement', leaf2, 'dev_status', { value: '已上线', evidenceId: store.addEvidence(projectId, ev(2)) });
   store.settleConflict('requirement', leaf2, 'dev_status', { value: '已上线', reason: '群里卢文确认已上线', by: '常浩' });
   assert.equal(store.syncExternal('requirement', leaf2, 'dev_status', { value: '测试中', evidence: table(2) }).state, '冲突中');
@@ -276,11 +276,14 @@ test('外部权威字段：冲突中不给单一当前值；与裁定或冲突�
 });
 
 test('证据档位：没有证据按待验证；常浩核实后才是已确认；摘录超过 300 字拒绝', t => {
-  const { store, projectId } = setup(t);
+  const { db, store, projectId } = setup(t);
   const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '录单' });
   assert.equal(store.assurance('requirement', leaf, 'delivery'), '待验证');
-  const id = store.addEvidence(projectId, ev());
-  store.linkEvidence(id, 'requirement', leaf, 'delivery');
+  // 挂证据只有两条路：提交附证据（常浩确认），或建对象时一起附；不再有单独的手工挂接入口
+  assert.equal(store.linkEvidence, undefined);
+  const r = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'delivery', value: null, baseVersion: 1, evidence: [ev()] });
+  const id = db.prepare("SELECT evidence_id FROM pm_evidence_links WHERE target_type='event' AND target_id=?").get(r.eventId).evidence_id;
+  assert.equal(store.events(projectId, { targetType: 'requirement', targetId: leaf }).at(-1).type, '证据', '挂证据有事件');
   assert.equal(store.assurance('requirement', leaf, 'delivery'), '待验证');
   assert.throws(() => store.verifyEvidence(id, {}), /核实人/);
   store.verifyEvidence(id, { by: '常浩' });
@@ -386,5 +389,18 @@ test('证据和它证明的值绑在一起：对象级证据不算字段的证�
   assert.equal(store.confirm(sub.id, { by: '常浩' }).results[0].state, 'stale');
   assert.equal(store.fieldView('requirement', other, 'dev_status').value, '测试中', '没有生成冲突');
   assert.throws(() => store.raiseConflict('requirement', other, 'dev_status', { value: '乱写', evidenceId: store.addEvidence(projectId, ev(8)) }), /只能取/);
+});
+
+test('证据不能跨项目：建对象引用别的项目的证据、用别的项目的证据生成冲突，都拒绝', t => {
+  const { store, projectId } = setup(t);
+  const other = store.createDirect('project', null, { name: '中台数据看板', kind: '指标型' });
+  const foreign = store.addEvidence(other, verified(1));
+  assert.throws(() => store.createDirect('requirement', projectId, { level: '小需求', title: '录单', acceptance: '已验收' }, { evidence: [{ id: foreign }] }), /没有这条证据/);
+  const src = store.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl' }, fields: ['dev_status'] });
+  const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '排课' });
+  store.registerExternal('requirement', leaf, 'dev_status', src);
+  store.syncExternal('requirement', leaf, 'dev_status', { value: '开发中', evidence: table(1) });
+  assert.throws(() => store.raiseConflict('requirement', leaf, 'dev_status', { value: '已上线', evidenceId: foreign }), /这个项目里的证据/);
+  assert.equal(store.fieldView('requirement', leaf, 'dev_status').value, '开发中');
 });
 
