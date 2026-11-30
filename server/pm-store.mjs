@@ -169,6 +169,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // §6.2 只提示、不拦的规则（v13）：页面在预览里显示。
   function hints(type, target, field, value) {
     const out = [];
+    // 挪到范围状态已是「不做 / 暂缓」的父级下面：父级同值重提不会再跟随（NMP110-P2-01），这里提醒单独设范围状态（NMP110-P2-12）。
+    if (type === 'requirement' && field === 'parent_id' && value) {
+      for (let p = row('requirement', value); p; p = p.parent_id ? row('requirement', p.parent_id) : null) {
+        if (CASCADE_SCOPES.includes(p.scope_status)) { out.push(`挪到的「${p.title}」范围状态是「${p.scope_status}」，挪进去的需求不会自动跟随，要就单独改它的范围状态`); break; }
+      }
+    }
     if (type === 'phase' && field === 'status' && value === '进行中') {
       const earlier = db.prepare("SELECT name FROM pm_phases WHERE project_id=? AND seq<? AND (status IS NULL OR status NOT IN ('已完成','已跳过'))").all(target.project_id, target.seq ?? 0);
       if (earlier.length) out.push(`前面的阶段还没完成：${earlier.map(p => p.name).join('、')}`);
@@ -386,10 +392,14 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   const scopeChange = it => (it.type === 'requirement' && ['update', 'suggest'].includes(it.op) ? (it.field === 'scope_status' ? it.value : it.field === undefined ? it.values?.scope_status : undefined) : undefined);
   const descendants = id => children(id).flatMap(c => [c.id, ...descendants(c.id)]);
   // 跟随用的子树快照：每个后代的 ID、父项、层级、当时算不算可跟随的叶子（没有子项、不是模块）和范围状态（决定要不要补跟随项）。
-  // 确认时重算，不一样就过期。这份提交自己会带来的变化不算：自己新建的需求整个不看（ignore），
-  // 自己单独改范围状态的节点（own）不比范围状态——这样不管提交项的顺序、分几次确认，结果都一样（#110 审查 NMP110-P1-02、P2-11）。
-  function subtree(id, { ignore = new Set(), own = [] } = {}) {
-    const kids = n => children(n).filter(c => !ignore.has(c.id));
+  // 确认时重算，不一样就过期。这份提交自己会带来的变化不算：
+  // - 自己新建的需求（ignore：ID → 新建时写的父项）本身不进快照、也不算谁的子项，但它下面的节点照样往下查（外部挂在它下面的会被发现）；
+  //   它现在的父项和新建时写的不一样（被外部挪过），就当普通节点算进去，快照对不上；
+  // - 自己单独改范围状态的节点（own）不比范围状态。
+  // 这样不管提交项的顺序、分几次确认结果都一样，预览后外部带来的结构变化又都能发现（#110 审查 NMP110-P1-02、P2-11）。
+  function subtree(id, { ignore = new Map(), own = [] } = {}) {
+    const skipped = c => ignore.has(c.id) && ignore.get(c.id) === c.parent_id;
+    const kids = n => children(n).flatMap(c => (skipped(c) ? kids(c.id) : [c]));
     const walk = n => kids(n).flatMap(c => [c.id, ...walk(c.id)]);
     return walk(id).sort().map(d => { const r = row('requirement', d); return { id: d, parent_id: r.parent_id, level: r.level ?? null, leaf: !kids(d).length && r.level !== '模块', scope_status: own.includes(d) ? '本提交单独改' : r.scope_status ?? null }; });
   }
@@ -408,10 +418,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     for (const [seq, it] of items.entries()) {
       if (it.type !== 'requirement' || !['update', 'suggest'].includes(it.op)) continue;
       const changes = it.field !== undefined ? { [it.field]: it.value } : it.values || {};
-      if (!('parent_id' in changes) && !('level' in changes)) continue;
+      const cur = row('requirement', it.id);
+      // 只拦真的会变的：表单带着原值整份提交时，同值的父项、层级不算结构变化（NMP110-P3-02）。
+      if (!(('parent_id' in changes && changes.parent_id !== cur.parent_id) || ('level' in changes && changes.level !== cur.level))) continue;
       for (const [id] of cascading) {
         const tree = [id, ...descendants(id)];
-        if ((it.id !== id && tree.includes(it.id)) || (changes.parent_id != null && tree.includes(changes.parent_id))) throw fail(422, `第 ${seq + 1} 项：改了「${row('requirement', id).title}」子树的结构（父项或层级），又在同一份提交里改它的范围状态，请分两次提交`, { code: 'PM_NOT_ALLOWED' });
+        if ((it.id !== id && tree.includes(it.id)) || (changes.parent_id != null && tree.includes(changes.parent_id))) throw fail(422, `第 ${seq + 1} 项：改了「${row('requirement', id).title}」子树的结构（父项或层级），又在同一份提交里改它的范围状态。请分两次提交：先提交并确认结构调整，再重新预览、确认范围状态（顺序反过来，挪进来的叶子不会跟随）`, { code: 'PM_NOT_ALLOWED' });
       }
     }
     // 同一份提交里在要跟随的子树下新建需求、又没写范围状态：新需求确认前不在树里，跟不上，要求写明或分两次提交。
@@ -532,7 +544,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
           if (target.version !== it.baseVersion) return done({ state: 'stale' });
           // 父级范围状态那一项：预览之后子树变了（新增、移走了需求，或有节点的层级变了、叶子集合因此变了），跟随项就不全了，整项按过期处理，要重新预览。
           if (it.guard) {
-            const ignore = new Set(db.prepare("SELECT e.target_id FROM pm_events e JOIN pm_submission_items i ON i.id=e.submission_item_id WHERE i.submission_id=? AND e.type='创建' AND e.target_type='requirement'").all(s.id).map(r => r.target_id));
+            const ignore = new Map(db.prepare("SELECT e.target_id, i.value FROM pm_events e JOIN pm_submission_items i ON i.id=e.submission_item_id WHERE i.submission_id=? AND e.type='创建' AND e.target_type='requirement'").all(s.id).map(r => [r.target_id, parse(r.value)?.parent_id ?? null]));
             if (JSON.stringify(subtree(it.targetId, { ignore, own: it.guard.own })) !== JSON.stringify(it.guard.subtree)) return done({ state: 'stale' });
           }
           if (it.op === 'evidence') {

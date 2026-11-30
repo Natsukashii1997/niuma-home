@@ -453,3 +453,59 @@ test('NMP110-P2-11：同一份提交里既改父级范围状态、又改它子�
     assert.match(r.body.error, /请分两次提交/);
   }
 });
+
+// ---------- #110 第 4 轮（新授权周期第 1 轮）审查返修的回归测试 ----------
+test('NMP110-P1-02（第 4 轮）：本提交自建的需求下面被外部挂了新需求、或自建需求被外部挪进子树，父级那一项都过期', async t => {
+  const { pm, call, projectId } = await setup(t);
+  // A：自建 C 在 M 下，先确认 C，外部在 C 下建 X，再确认 M → stale
+  {
+    const { mod } = tree(pm)(projectId);
+    const pv = await page(call, projectId, [
+      { op: 'create', type: 'requirement', values: { level: '功能点', title: 'C', parent_id: mod, scope_status: '不做' } },
+      { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+    const c = (await confirmAll(call, pv, { only: [pv.items[0].id] })).results[0].createdId;
+    await confirmAll(call, await page(call, projectId, [{ op: 'create', type: 'requirement', values: { level: '小需求', title: 'X', parent_id: c, scope_status: '确认要做' } }]));
+    assert.deepEqual((await confirmAll(call, pv)).results.map(x => x.state), ['stale', 'failed'], '父级过期，L 的跟随项不执行');
+    assert.equal(pm.get('requirement', mod).scope_status, null);
+  }
+  // B：自建 C 在子树外，先确认 C，外部把 C 挪进 M 的子树，再确认 M → stale
+  {
+    const { mod, f } = tree(pm)(projectId);
+    const outside = pm.createDirect('requirement', projectId, { level: '模块', title: '外面' });
+    const pv = await page(call, projectId, [
+      { op: 'create', type: 'requirement', values: { level: '小需求', title: 'C2', parent_id: outside } },
+      { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+    const c = (await confirmAll(call, pv, { only: [pv.items[0].id] })).results[0].createdId;
+    await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: c, field: 'parent_id', value: f, baseVersion: 1 }]));
+    assert.deepEqual((await confirmAll(call, pv)).results.map(x => x.state), ['stale', 'failed']);
+    assert.equal(pm.get('requirement', mod).scope_status, null);
+  }
+  // 对照：自建 C 下面没有外部变化时照常通过（P2-11 的行为不变）
+  {
+    const { mod } = tree(pm)(projectId);
+    const pv = await page(call, projectId, [
+      { op: 'create', type: 'requirement', values: { level: '功能点', title: 'C3', parent_id: mod, scope_status: '不做' } },
+      { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+    await confirmAll(call, pv, { only: [pv.items[0].id] });
+    assert.ok((await confirmAll(call, pv)).results.every(x => x.state === 'confirmed'));
+  }
+});
+
+test('NMP110-P3-02 / P2-12：同值的父项、层级不算结构变化；真改结构时 422 写明先调结构再改范围状态；挪到已「不做」的父级下有提示', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const { mod, f } = tree(pm)(projectId);
+  const same = await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [
+    { op: 'update', type: 'requirement', id: f, values: { title: 'F 改名', level: '功能点', parent_id: mod }, baseVersion: 1 },
+    { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }] });
+  assert.equal(same.status, 200, JSON.stringify(same.body));
+  await call('POST', `/api/v3/pm/submissions/${same.body.id}/reject`, {});
+  const real = await call('POST', `/api/v3/pm/projects/${projectId}/changes/preview`, { items: [
+    { op: 'update', type: 'requirement', id: f, field: 'level', value: '模块', baseVersion: 1 },
+    { op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }] });
+  assert.equal(real.status, 422);
+  assert.match(real.body.error, /先提交并确认结构调整，再重新预览、确认范围状态/);
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: mod, field: 'scope_status', value: '不做', baseVersion: 1 }]));
+  const stray = pm.createDirect('requirement', projectId, { level: '小需求', title: '游离' });
+  const mv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: stray, field: 'parent_id', value: f, baseVersion: 1 }]);
+  assert.match(mv.items[0].hints.join(), /「M」范围状态是「不做」，挪进去的需求不会自动跟随/);
+});
