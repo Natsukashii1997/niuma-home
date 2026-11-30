@@ -341,3 +341,63 @@ test('NMP110-P3-01：system 字段不接受附证据', async t => {
   assert.equal(r.status, 422);
   assert.match(r.body.error, /由服务端维护/);
 });
+
+// ---------- #110 第 2 轮审查返修的回归测试 ----------
+test('NMP110-P1-02（第 2 轮）：预览后子树里有节点从「模块」改成「功能点」（叶子集合变了），父级那一项过期，不漏跟随', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const m = pm.createDirect('requirement', projectId, { level: '模块', title: 'M' });
+  const c = pm.createDirect('requirement', projectId, { level: '模块', title: 'C', parent_id: m });
+  const pv = await page(call, projectId, [{ op: 'update', type: 'requirement', id: m, field: 'scope_status', value: '不做', baseVersion: 1 }]);
+  assert.deepEqual(pv.items.map(i => i.targetId), [m], 'C 是模块，预览时不是叶子');
+  assert.deepEqual(pv.items[0].guard.subtree, [{ id: c, parent_id: m, level: '模块', leaf: false }]);
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'requirement', id: c, field: 'level', value: '功能点', baseVersion: 1 }]));
+  const r = await confirmAll(call, pv);
+  assert.deepEqual(r.results.map(x => x.state), ['stale']);
+  assert.equal(pm.get('requirement', m).scope_status, null);
+});
+
+test('NMP110-P2-08 / P2-09：一项改几个字段版本只 +1、按最终状态校验（和字段顺序无关）；定稿指标一次改几个口径只新开一个完整版本', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const d = pm.createDirect('decision', projectId, { status: '待决策', question: 'Q' });
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'decision', id: d, values: { status: '已决定', decision: '做', basis: '会上定' }, baseVersion: 1 }]));
+  assert.equal(pm.get('decision', d).version, 2, '4 个字段（含自动补的决策人）一次确认，版本只 +1');
+  assert.deepEqual(pm.events(projectId, { targetType: 'decision', targetId: d }).filter(e => e.type !== '创建').map(e => e.field), ['decision', 'basis', 'decided_by', 'status']);
+  // 已决定 → 撤回，同时清掉内容：最终状态合法就过
+  const back = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'decision', id: d, values: { status: '撤回', decision: null, basis: null }, baseVersion: 2 }]));
+  assert.equal(back.results[0].state, 'confirmed');
+  // 任务从关联需求改成关联里程碑：中间状态两个都填，最终只有一个
+  const req = pm.createDirect('requirement', projectId, { level: '功能点', title: 'R' });
+  const ms = pm.createDirect('milestone', projectId, { name: 'M' });
+  const task = pm.createDirect('task', projectId, { title: 'T', requirement_id: req });
+  const sw = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'task', id: task, values: { requirement_id: null, milestone_id: ms }, baseVersion: 1 }]));
+  assert.equal(sw.results[0].state, 'confirmed');
+  assert.deepEqual([pm.get('task', task).requirement_id, pm.get('task', task).milestone_id, pm.get('task', task).version], [null, ms, 2]);
+  // 最终状态不合法照样拦
+  const both = await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'task', id: task, values: { requirement_id: req }, baseVersion: 2 }]));
+  assert.equal(both.results[0].state, 'failed');
+  // 定稿指标改两个口径字段：只多一个版本，内容是改完的完整口径
+  const met = pm.createDirect('metric', projectId, { code: 'M-01', name: '新签金额', definition: '旧定义', formula: 'a+b', status: '已定稿' });
+  await confirmAll(call, await page(call, projectId, [{ op: 'update', type: 'metric', id: met, values: { definition: '新定义', formula: 'a+b-c' }, baseVersion: 1 }]));
+  const versions = pm.metricVersions(met);
+  assert.equal(versions.length, 2);
+  assert.deepEqual([versions[1].version_no, versions[1].content.definition, versions[1].content.formula], [2, '新定义', 'a+b-c']);
+  assert.match(versions[1].change, /definition：.*；formula：/);
+  assert.equal(pm.get('metric', met).version, 2);
+});
+
+test('NMP110-P2-10：处理冲突时 externalIsRight 只能是布尔值，"false"、0、null 都 400，冲突不动', async t => {
+  const { pm, call, projectId } = await setup(t);
+  const leaf = pm.createDirect('requirement', projectId, { level: '功能点', title: '录单' });
+  pm.registerExternal('requirement', leaf, 'dev_status', pm.addSource(projectId, { kind: '飞书多维表格', locator: { tableId: 't' }, fields: ['dev_status'] }));
+  pm.syncExternal('requirement', leaf, 'dev_status', { value: '开发中', evidence: { sourceSystem: '飞书多维表格', locator: { appToken: 'a', tableId: 't', recordId: 'r', revision: 1 } } });
+  pm.raiseConflict('requirement', leaf, 'dev_status', { value: '已上线', evidenceId: pm.addEvidence(projectId, ev(8)) });
+  for (const bad of ['false', 0, null, 'true']) {
+    const base = { type: 'requirement', id: leaf, field: 'dev_status', externalIsRight: bad };
+    assert.equal((await call('POST', '/api/v3/pm/actions/settle/preview', base)).status, 400, `预览 ${JSON.stringify(bad)}`);
+    assert.equal((await call('POST', '/api/v3/pm/actions/settle/confirm', { ...base, token: 'x' })).status, 400, `确认 ${JSON.stringify(bad)}`);
+  }
+  assert.equal(pm.fieldView('requirement', leaf, 'dev_status').conflict.state, '冲突中');
+  const ok = (await call('POST', '/api/v3/pm/actions/settle/preview', { type: 'requirement', id: leaf, field: 'dev_status', externalIsRight: true })).body;
+  assert.equal((await call('POST', '/api/v3/pm/actions/settle/confirm', { type: 'requirement', id: leaf, field: 'dev_status', externalIsRight: true, token: ok.token })).status, 200);
+  assert.equal(pm.fieldView('requirement', leaf, 'dev_status').value, '开发中');
+});

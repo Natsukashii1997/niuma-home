@@ -183,31 +183,41 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   }
   const pick = (obj, keys) => Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
 
-  // 改一个字段：§6.2 的转换规则在这里查；返回事件 ID。调用方负责事务和版本检查。
-  function apply(type, target, field, value, { by, reason, evidenceIds = [], itemId }) {
-    const t = typeOf(type), f = t.fields[field];
-    const err = fieldError(type, field, value); if (err) throw fail(422, err);
-    refCheck(type, field, value, projectOf(type, target.id));
-    if (type === 'requirement') treeCheck(target, { [field]: value });
-    crossCheck(type, { ...target, [field]: value });
-    const changing = !same(target[field] ?? null, value);
-    // 要证据的取值：值要变时只认这次附上的证据（旧值的证据不支撑新值）；值没变时认已挂在这个字段上的。
-    if (f.needsEvidence?.includes(value) && !evidenceIds.length && (changing || !evidenceFor(type, target.id, field).length)) throw fail(422, `${type}.${field} 改为「${value}」必须至少挂一条证据`);
-    if (type === 'phase' && field === 'status' && value === '进行中' && db.prepare("SELECT 1 FROM pm_phases WHERE project_id=? AND status='进行中' AND id<>?").get(target.project_id, target.id)) throw fail(422, '同一项目同一时刻最多一个进行中的阶段');
-    if (type === 'milestone' && field === 'plan_date' && target.plan_date && !reason) throw fail(422, '改里程碑计划日期要写原因');
-    const before = target[field] ?? null;
-    if (type === 'metric' && METRIC_DEFINITION_FIELDS.includes(field) && target.status === '已定稿') {
-      const last = db.prepare('SELECT MAX(version_no) AS n FROM pm_metric_versions WHERE metric_id=?').get(target.id).n;
-      const content = { ...pick(target, METRIC_DEFINITION_FIELDS), [field]: value };
-      db.prepare('INSERT INTO pm_metric_versions (id,metric_id,version_no,effective_at,change,reason,confirmed_by,content,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(newId('mtv'), target.id, last + 1, stamp(), `${field}：${JSON.stringify(before)} → ${JSON.stringify(value)}`, reason ?? null, by ?? null, JSON.stringify(content), stamp());
+  // 改一个对象的一个或几个字段（changes：{ 字段: 新值 }）：§6.2 的转换规则在这里查；返回最后一条事件的 ID。调用方负责事务。
+  // 几个字段一起改时先拼出最终的整行，对最终状态做一次结构和交叉校验（不看中间状态，和字段顺序无关），
+  // 再用一条 UPDATE 写进去、版本只 +1；已定稿指标的口径字段改几个都只新开一个完整版本。每个字段各记一条事件，都挂这次的证据。
+  function apply(type, target, changes, { by, reason, evidenceIds = [], itemId }) {
+    const t = typeOf(type), fields = Object.keys(changes), projectId = projectOf(type, target.id);
+    if (!fields.length) throw fail(422, '没有要改的字段');
+    for (const field of fields) { const err = fieldError(type, field, changes[field]); if (err) throw fail(422, err); refCheck(type, field, changes[field], projectId); }
+    const next = { ...target, ...changes };
+    if (type === 'requirement') treeCheck(target, changes);
+    crossCheck(type, next);
+    const changing = fields.filter(f => !same(target[f] ?? null, changes[f]));
+    for (const field of fields) {
+      const value = changes[field];
+      // 要证据的取值：值要变时只认这次附上的证据（旧值的证据不支撑新值）；值没变时认已挂在这个字段上的。
+      if (t.fields[field].needsEvidence?.includes(value) && !evidenceIds.length && (changing.includes(field) || !evidenceFor(type, target.id, field).length)) throw fail(422, `${type}.${field} 改为「${value}」必须至少挂一条证据`);
     }
-    const changed = db.prepare(`UPDATE ${t.table} SET ${field}=?, version=version+1, updated_at=? WHERE id=? AND version=?`).run(encode(f, value), stamp(), target.id, target.version).changes;
+    if (type === 'phase' && changes.status === '进行中' && db.prepare("SELECT 1 FROM pm_phases WHERE project_id=? AND status='进行中' AND id<>?").get(target.project_id, target.id)) throw fail(422, '同一项目同一时刻最多一个进行中的阶段');
+    if (type === 'milestone' && 'plan_date' in changes && target.plan_date && !reason) throw fail(422, '改里程碑计划日期要写原因');
+    const defs = changing.filter(f => METRIC_DEFINITION_FIELDS.includes(f));
+    if (type === 'metric' && defs.length && target.status === '已定稿') {
+      const last = db.prepare('SELECT MAX(version_no) AS n FROM pm_metric_versions WHERE metric_id=?').get(target.id).n;
+      db.prepare('INSERT INTO pm_metric_versions (id,metric_id,version_no,effective_at,change,reason,confirmed_by,content,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(newId('mtv'), target.id, last + 1, stamp(), defs.map(f => `${f}：${JSON.stringify(target[f] ?? null)} → ${JSON.stringify(changes[f])}`).join('；'), reason ?? null, by ?? null, JSON.stringify(pick(next, METRIC_DEFINITION_FIELDS)), stamp());
+    }
+    const changed = db.prepare(`UPDATE ${t.table} SET ${fields.map(f => `${f}=?`).join(', ')}, version=version+1, updated_at=? WHERE id=? AND version=?`)
+      .run(...fields.map(f => encode(t.fields[f], changes[f])), stamp(), target.id, target.version).changes;
     if (!changed) throw fail(409, '对象已被改过，请刷新后重试', { code: 'PM_STALE' });
-    if (changing) unlinkField(type, target.id, field, evidenceIds);
-    const kind = type === 'milestone' && field === 'plan_date' ? '改期' : type === 'decision' && field === 'status' ? '决策' : field === 'acceptance' ? '验收' : f.type === 'enum' ? '状态变化' : '字段变化';
-    const eventId = event({ projectId: projectOf(type, target.id), type: kind, targetType: type, targetId: target.id, field, before, after: value, summary: reason, by, itemId });
-    linkAll(evidenceIds, eventId);
+    let eventId;
+    for (const field of fields) {
+      if (changing.includes(field)) unlinkField(type, target.id, field, evidenceIds);
+      const f = t.fields[field];
+      const kind = type === 'milestone' && field === 'plan_date' ? '改期' : type === 'decision' && field === 'status' ? '决策' : field === 'acceptance' ? '验收' : f.type === 'enum' ? '状态变化' : '字段变化';
+      eventId = event({ projectId, type: kind, targetType: type, targetId: target.id, field, before: target[field] ?? null, after: changes[field], summary: reason, by, itemId });
+      linkAll(evidenceIds, eventId);
+    }
     return eventId;
   }
 
@@ -375,6 +385,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // 同一份提交里上下几级父级都在改，叶子跟最近的那一级，和提交项的顺序无关。父级那一项记下当时的整棵子树（guard），确认时复核。
   const scopeChange = it => (it.type === 'requirement' && ['update', 'suggest'].includes(it.op) ? (it.field === 'scope_status' ? it.value : it.field === undefined ? it.values?.scope_status : undefined) : undefined);
   const descendants = id => children(id).flatMap(c => [c.id, ...descendants(c.id)]);
+  // 跟随用的子树快照：每个后代的 ID、父项、层级，以及当时算不算可跟随的叶子（没有子项、不是模块）。确认时重算，不一样就过期。
+  const subtree = id => descendants(id).sort().map(d => { const r = row('requirement', d); return { id: d, parent_id: r.parent_id, level: r.level ?? null, leaf: !children(d).length && r.level !== '模块' }; });
   function withCascade(items) {
     const out = items.map((it, seq) => ({ ...it, seq }));
     const explicit = new Set(items.filter(it => scopeChange(it) !== undefined).map(it => it.id));
@@ -383,7 +395,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       const value = scopeChange(it);
       if (!CASCADE_SCOPES.includes(value) || row('requirement', it.id).scope_status === value) continue;
       cascading.set(it.id, seq);
-      out[seq].guard = { descendants: descendants(it.id).sort() };
+      out[seq].guard = { subtree: subtree(it.id) };
     }
     // 同一份提交里在要跟随的子树下新建需求、又没写范围状态：新需求确认前不在树里，跟不上，要求写明或分两次提交。
     for (const [seq, it] of items.entries()) {
@@ -501,8 +513,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
           }
           const target = must(it.type, it.targetId);
           if (target.version !== it.baseVersion) return done({ state: 'stale' });
-          // 父级范围状态那一项：预览之后子树变了（新增、移走了需求），跟随项就不全了，整项按过期处理，要重新预览。
-          if (it.guard && JSON.stringify(descendants(it.targetId).sort()) !== JSON.stringify(it.guard.descendants)) return done({ state: 'stale' });
+          // 父级范围状态那一项：预览之后子树变了（新增、移走了需求，或有节点的层级变了、叶子集合因此变了），跟随项就不全了，整项按过期处理，要重新预览。
+          if (it.guard && JSON.stringify(subtree(it.targetId)) !== JSON.stringify(it.guard.subtree)) return done({ state: 'stale' });
           if (it.op === 'evidence') {
             // 证据证明的值和当前值不同时，不挂在字段上（它不支撑当前值）；外部权威字段由此生成冲突。
             const x = it.field ? external(it.type, it.targetId, it.field) : null;
@@ -515,7 +527,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
             linkAll(ids, eventId);
             return done({ state: 'confirmed', eventId });
           }
-          // 一项里的字段在同一个事务里一起改：状态放最后（决策改「已决定」时决定内容和依据先写上）；决策改「已决定」没写决策人就记确认人。
+          // 一项里的字段一起改（apply 按最终状态校验、版本只 +1）；事件按字段记，状态那条排最后；决策改「已决定」没写决策人就记确认人。
           const changes = it.field ? { [it.field]: it.value } : { ...it.value };
           if (it.type === 'decision' && changes.status === '已决定' && changes.decided_by === undefined && !filled(target.decided_by)) changes.decided_by = by;
           const fields = Object.keys(changes).sort((a, b) => (a === 'status') - (b === 'status'));
@@ -523,9 +535,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
           // 这一项附的证据挂到这一项改的每个字段上，记下各自证明的值。
           const evidenceIds = attach(s.projectId, it.evidence, it.type, it.targetId, null, { agent, owner });
           for (const f of fields) for (const e of evidenceIds) link(e, it.type, it.targetId, f, changes[f]);
-          let cur = target, eventId;
-          for (const f of fields) { eventId = apply(it.type, cur, f, changes[f], { by, reason: it.reason, evidenceIds, itemId: it.id }); cur = must(it.type, it.targetId); }
-          return done({ state: 'confirmed', eventId });
+          const ordered = Object.fromEntries(fields.map(f => [f, changes[f]]));
+          return done({ state: 'confirmed', eventId: apply(it.type, target, ordered, { by, reason: it.reason, evidenceIds, itemId: it.id }) });
         });
       } catch (error) {
         if (!error.status) throw error;
@@ -626,6 +637,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       keys: ['type', 'id', 'field', 'externalIsRight', 'value', 'reason'],
       look({ type, id, field, externalIsRight, value, reason }) {
         typeOf(str(type, 'type')); str(id, 'id'); str(field, 'field'); must(type, id);
+        if (externalIsRight !== undefined && typeof externalIsRight !== 'boolean') throw fail(400, 'externalIsRight 只能是 true 或 false');
         const x = external(type, id, field); if (!x || x.conflict_state === '无') throw fail(409, '这个字段没有待处理的冲突');
         if (!externalIsRight) {
           if (!filled(reason)) throw fail(422, '人工裁定要写理由');
@@ -634,7 +646,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
         const v = fieldView(type, id, field);
         return { now: { ...v, externalEvidence: evidenceFull(v.externalEvidenceId), conflictEvidence: evidenceFull(v.conflict?.evidenceId) }, change: externalIsRight ? { 外部值正确: parse(x.external_value) } : { 裁定: value ?? null, 理由: reason } };
       },
-      run: a => settle(a.type, a.id, a.field, { externalIsRight: !!a.externalIsRight, value: a.value ?? null, reason: a.reason, by: OWNER }),
+      run: a => settle(a.type, a.id, a.field, { externalIsRight: a.externalIsRight === true, value: a.value ?? null, reason: a.reason, by: OWNER }),
     },
     verify: {
       keys: ['evidenceId'],
