@@ -232,9 +232,14 @@ test('NMP112-P2-04：同名对账只在同一层级里对；飞书同名有多�
     { key: 'b', object: 'requirement', values: { level: '小需求', title: '复制' } },
   ];
   const { same, possible } = linkSameRequirements(items);
-  assert.deepEqual(same, []);
-  assert.equal(possible.find(x => x.key === 'b').why, '飞书里同名的有 2 条');
+  assert.deepEqual(same, [{ key: 'b', sameAs: '飞书功能清单:t:r2' }], '严格同层级：小需求只对小需求（常浩 2026-11-30 定）');
   assert.equal(items.find(i => i.key === 'a').sameAs, undefined, '功能点不和模块自动对');
+  assert.match(possible.find(x => x.key === 'a').why, /层级不同/);
+  // 同一层级里同名多条：不自动选
+  const dup = [...items.slice(0, 2), { key: '飞书功能清单:t:r3', object: 'requirement', values: { level: '功能点', title: '复制' } }, { key: 'c', object: 'requirement', values: { level: '功能点', title: '复制' } }];
+  const r = linkSameRequirements(dup);
+  assert.deepEqual(r.same, []);
+  assert.equal(r.possible.find(x => x.key === 'c').why, '飞书里同名的有 2 条');
 });
 
 test('NMP112-P2-02：逐来源列原始读取条数、映射出的条目、冲突、未知；跨来源或没写来源的单列一行', () => {
