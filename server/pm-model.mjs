@@ -34,9 +34,8 @@ export const PM_TYPES = {
     status: oneOf(['未开始', '进行中', '已达成', '延期', '取消']),
     acceptance: oneOf(['未提交', '待验收', '返修', '已验收'], 'agent', { ownerValues: ['已验收'], needsEvidence: ['已验收'] }),
   } },
-  workstream: { table: 'pm_workstreams', prefix: 'wks', parent: 'project', fields: { name: text() } },
   requirement: { table: 'pm_requirements', prefix: 'req', parent: 'project', fields: {
-    parent_id: ref('requirement'), level: oneOf(['模块', '功能点', '小需求']), workstream_id: ref('workstream'),
+    parent_id: ref('requirement'), level: oneOf(['模块', '功能点', '小需求']), workstream: text(),
     title: text(), description: text(), source: text(), priority: text(),
     scope_status: oneOf(['提出', '确认要做', '暂缓', '不做'], 'owner'),
     dev_status: oneOf(['未排期', '已排期', '开发中', '测试中', '已上线'], 'agent', { leaf: true }), // 侧边栏项目以飞书功能清单为准（登记在 pm_external_fields），其他项目由牛马之家维护
@@ -46,6 +45,7 @@ export const PM_TYPES = {
   } },
   task: { table: 'pm_tasks', prefix: 'tsk', parent: 'project', fields: {
     title: text(), owner: text(), due: date(), status: oneOf(['待办', '进行中', '已完成', '取消']),
+    requirement_id: ref('requirement'), milestone_id: ref('milestone'),
   } },
   metric: { table: 'pm_metrics', prefix: 'met', parent: 'project', fields: {
     code: text(), name: text(), definition: text(), formula: text(), scope: text(), unit: text(), grain: text(),
@@ -53,15 +53,12 @@ export const PM_TYPES = {
     status: oneOf(['草稿', '评审中', '已定稿', '已废弃'], 'agent', { ownerValues: ['已定稿', '已废弃'] }),
   } },
   metric_check: { table: 'pm_metric_checks', prefix: 'chk', parent: 'project', fields: {
-    metric_id: ref('metric'), metric_version_id: text(), period: text(), sides: json(), diff: text(), tolerance: text(),
-    conclusion: oneOf(['一致', '有差异待解释', '差异已解释', '不通过'], 'agent', { needsEvidence: ['一致', '差异已解释', '不通过'] }),
+    metric_id: ref('metric'), metric_version_id: text(), period: text(), // metric_version_id 必须是 metric_id 的某个版本，服务层查 sides: json(), diff: text(), tolerance: text(),
+    conclusion: oneOf(['一致', '有差异待解释', '差异已解释', '不通过'], 'agent', { needsEvidence: ['一致', '有差异待解释', '差异已解释', '不通过'] }),
     explanation: text(),
   } },
-  deliverable: { table: 'pm_deliverables', prefix: 'dlv', parent: 'project', fields: {
-    milestone_id: ref('milestone'), name: text(), version_label: text(), type: text(), test_evidence: text(), launch_record: text(), acceptance_conclusion: text('owner'),
-  } },
   decision: { table: 'pm_decisions', prefix: 'dec', parent: 'project', fields: {
-    status: oneOf(['待决策', '已决定', '撤回'], 'owner', { agentCreate: '待决策' }),
+    status: oneOf(['待决策', '已决定', '撤回'], 'owner', { agentCreate: '待决策' }), // 智能体新建决策必须带 status:'待决策' 和 question
     question: text(), options: json(), recommendation: text(),
     decided_by: text('owner'), decision: text('owner'), basis: text(), impact: text(), links: json(),
   } },
@@ -76,6 +73,17 @@ export const METRIC_DEFINITION_FIELDS = ['definition', 'formula', 'scope', 'unit
 
 export const EVENT_TYPES = ['创建', '状态变化', '字段变化', '改期', '决策', '验收', '同步', '冲突', '裁定', '证据', '更正', '回填', '文档有新版本', '发送', '记一笔'];
 export const SOURCE_SYSTEMS = ['飞书消息', '飞书文档', '飞书多维表格', '牛马之家确认', '常浩私聊', '本地文件', '记忆日报'];
+// §6.3 每种来源的证据定位必填哪几项（值必须是非空字符串或数字）。本地文件另要 line / heading / jsonPath 三选一。
+export const LOCATOR_KEYS = {
+  飞书消息: ['messageId'],
+  飞书文档: ['docToken', 'revision'],
+  飞书多维表格: ['appToken', 'tableId', 'recordId'],
+  牛马之家确认: ['submissionItemId'],
+  常浩私聊: ['messageId'],
+  本地文件: ['path'],
+  记忆日报: ['docToken', 'date'],
+};
+export const LOCAL_FILE_ANCHORS = ['line', 'heading', 'jsonPath'];
 
 export function typeOf(name) {
   const t = PM_TYPES[name];
