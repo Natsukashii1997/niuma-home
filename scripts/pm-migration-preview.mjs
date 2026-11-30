@@ -13,7 +13,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { readSidebarTables, mapSidebar } from '../server/pm-sidebar-feishu.mjs';
 import { evidenceError, createPmStore } from '../server/pm-store.mjs';
-import { PM_TYPES, EVENT_TYPES, OWNER, fieldError } from '../server/pm-model.mjs';
+import { importPart } from '../server/pm-import.mjs';
+import { PM_TYPES, EVENT_TYPES, fieldError } from '../server/pm-model.mjs';
 import { openDb } from '../server/db.mjs';
 
 const OBJECTS = [...Object.keys(PM_TYPES), 'event'];
@@ -111,73 +112,11 @@ function resolveRefs(items, project) {
 }
 
 // 试入库（NMP112-P1-01）：在临时库里按真实服务层把这个项目的条目建一遍，建不成的列成问题；临时库用完就删，不碰正式库。
-// 普通对象走 createDirect（字段、引用、需求树、交叉校验、要证据的取值都查）；飞书叶子的外部权威字段走正式的
-// addSource → registerExternal → syncExternal（来源属于本项目、负责这个字段、目标是叶子都查），之后再在它下面挂子项会被需求树规则拦下。
-// 引用的目标必须已经建好：没建成的报「依赖的 X 没建成」，存在但还没建的（顺序不对）也报，不当成空引用；
-// 只作说明的引用（需求所属版本、里程碑关联的需求、决策关联的指标等）在全部建完后再查一遍目标都建成了。
-// 事件不是对象：类型由格式检查查，引用由引用解析查类型，这里再查引用的目标建成了。和飞书对上（sameAs）的不重复建，引用它的改指向飞书那条。
-const ORDER = ['phase', 'milestone', 'requirement', 'metric', 'metric_check', 'task', 'decision', 'risk'];
+// 和门 B 正式入库是同一段代码（server/pm-import.mjs 的 importPart），预览里建不成的，入库时同样跳过。
 function dryRun(part) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'pm-dryrun-')), db = openDb(dir), problems = [];
-  try {
-    const pm = createPmStore(db);
-    const items = part.items, byKeyMap = new Map(items.map(i => [i.key, i]));
-    const eff = k => (k && byKeyMap.get(k)?.sameAs) || k;
-    const at = it => `${part.project}｜${it.key}`;
-    const evidence = it => [{ ...it.evidence, tier: it.tier, ...(it.tier === '已确认' && { verifiedBy: OWNER, verifiedAt: new Date(0).toISOString() }) }];
-    const proj = items.find(i => i.object === 'project');
-    const projectId = pm.createDirect('project', null, { name: part.project, ...(proj?.values || {}) }, proj ? { evidence: evidence(proj) } : {});
-    const ids = new Map(), failed = new Set(), sources = new Map();
-    const stop = message => Object.assign(new Error(message), { status: 424 });
-    const ref = (it, name) => {
-      const k = eff(it.resolved?.[name]); if (!k) return null;
-      if (failed.has(k)) throw stop(`依赖的「${k}」没建成`);
-      if (!ids.has(k)) throw stop(`引用的「${k}」还没建（入库顺序不对）`);
-      return ids.get(k);
-    };
-    const values = it => {
-      const v = { ...it.values };
-      for (const k of Object.keys(v)) if (v[k] === null) delete v[k];
-      if (it.object === 'requirement') { const parent = it.resolved?.parent ? ref(it, 'parent') : ref(it, 'requirement'); if (parent) v.parent_id = parent; }
-      if (it.object === 'milestone') { const ph = ref(it, 'phase'); if (ph) v.phase_id = ph; }
-      if (it.object === 'task') { const r = ref(it, 'requirement'), m = ref(it, 'milestone'); if (r) v.requirement_id = r; if (m) v.milestone_id = m; }
-      if (it.object === 'metric_check') { const m = ref(it, 'metric'); if (m) { v.metric_id = m; v.metric_version_id = pm.metricVersions(m)[0]?.id; } }
-      return v;
-    };
-    // 外部权威字段：同一张飞书表登记一个来源，负责这张表映射出的外部字段。
-    const external = (it, id) => {
-      const fields = Object.keys(it.external || {}); if (!fields.length) return;
-      const loc = it.evidence?.locator || {}, k = `${loc.appToken}|${loc.tableId}`;
-      if (!sources.has(k)) sources.set(k, pm.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: loc.appToken, tableId: loc.tableId }, fields }));
-      for (const f of fields) {
-        pm.registerExternal(it.object, id, f, sources.get(k));
-        if (it.external[f].value != null) pm.syncExternal(it.object, id, f, { value: it.external[f].value, evidence: { ...it.evidence, tier: it.tier } });
-      }
-    };
-    const create = it => {
-      try { const id = pm.createDirect(it.object, projectId, values(it), { evidence: evidence(it) }); ids.set(it.key, id); external(it, id); }
-      catch (e) { if (!e.status) throw e; failed.add(it.key); problems.push({ at: at(it), problem: `试入库失败：${e.message}` }); }
-    };
-    for (const type of ORDER) {
-      let todo = items.filter(i => i.object === type && !i.sameAs);
-      if (type !== 'requirement') { todo.forEach(create); continue; }
-      // 需求按上级先建：一轮建不动（上级没建、也没失败）的就是引用成环。
-      while (todo.length) {
-        const ready = todo.filter(it => { const k = eff(it.resolved?.parent ?? it.resolved?.requirement); return !k || ids.has(k) || failed.has(k) || !byKeyMap.has(k); });
-        if (!ready.length) { for (const it of todo) { failed.add(it.key); problems.push({ at: at(it), problem: '试入库失败：上级需求引用成环' }); } break; }
-        ready.forEach(create);
-        todo = todo.filter(it => !ready.includes(it));
-      }
-    }
-    // 全部建完后，每条（含事件、只作说明的引用）引用的目标都要建成了。
-    for (const it of items) {
-      if (failed.has(it.key)) continue;
-      for (const [name, v] of Object.entries(it.resolved || {})) for (const k of [].concat(v).filter(Boolean).map(eff)) {
-        if (!ids.has(k)) problems.push({ at: at(it), problem: `引用 ${name} 的「${k}」${failed.has(k) ? '没建成' : '不在这次入库范围里'}` });
-      }
-    }
-  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
-  return problems;
+  const dir = mkdtempSync(path.join(tmpdir(), 'pm-dryrun-')), db = openDb(dir);
+  try { return importPart(createPmStore(db), part, { verifiedAt: new Date(0).toISOString() }).problems; }
+  finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
 // parts：[{ project, sources, items, conflicts, unknowns, questions?, valueMaps? }]

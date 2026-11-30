@@ -76,7 +76,14 @@ export function rollupLabel(children) {
 
 export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${prefix}-${randomBytes(6).toString('hex')}` } = {}) {
   const stamp = () => new Date(now()).toISOString();
-  const tx = fn => { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
+  // 可嵌套：外层开事务，里层用保存点。门 B 入库把整批放在一个外层事务里（失败整批不留），单条建不成只退回那一条的保存点。
+  let depth = 0;
+  const tx = fn => {
+    const sp = depth ? `pm_sp${depth}` : null;
+    db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE'); depth++;
+    try { const r = fn(); depth--; db.exec(sp ? `RELEASE ${sp}` : 'COMMIT'); return r; }
+    catch (e) { depth--; db.exec(sp ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK'); throw e; }
+  };
 
   const row = (type, id) => decodeRow(type, db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE id=?`).get(id));
   const must = (type, id) => { const r = row(type, id); if (!r) throw fail(404, `没有这个${type}：${id}`); return r; };
@@ -652,7 +659,7 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     for (const r of all) { const k = r.parent_id ?? ''; byParent.set(k, [...(byParent.get(k) || []), r]); }
     const build = r => {
       const kids = (byParent.get(r.id) || []).map(build);
-      if (!kids.length && r.level !== '模块') return { ...r, leaf: true, dev_status: fieldView('requirement', r.id, 'dev_status'), launch_date: fieldView('requirement', r.id, 'launch_date') };
+      if (!kids.length && r.level !== '模块') return { ...r, leaf: true, assurance: assurance('requirement', r.id), dev_status: fieldView('requirement', r.id, 'dev_status'), launch_date: fieldView('requirement', r.id, 'launch_date') };
       const leaves = []; const walk = n => (n.leaf ? leaves.push(n) : n.children.forEach(walk)); kids.forEach(walk);
       // 冲突中又没裁定的叶子没有单一值：不当成「未排期」算进汇总，单独计数；剩下的全是冲突时标「待裁定」（#111 审查 NMP111-P2-01）。
       const flat = leaves.map(l => ({ scope_status: l.scope_status, dev_status: l.dev_status.value ?? l.dev_status.ruling?.value ?? null, conflict: !!l.dev_status.conflict && !l.dev_status.ruling }));
@@ -663,14 +670,15 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       const settledLabel = rollupLabel(flat.filter(l => !l.conflict || l.scope_status === '不做'));
       const label = conflicts ? '待裁定' : settledLabel;
       const { dev_status, launch_date, delivery, acceptance, ...rest } = r;
-      return { ...rest, leaf: false, children: kids, rollup: { label, ...(conflicts && { settledLabel }), counts, conflicts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
+      return { ...rest, leaf: false, assurance: assurance('requirement', r.id), children: kids, rollup: { label, ...(conflicts && { settledLabel }), counts, conflicts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
     };
     return (byParent.get('') || []).map(build);
   }
 
   function project(id) {
     const p = must('project', id);
-    const list = (type, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(id).map(r => decodeRow(type, r));
+    // 每条带 assurance（对象本身证据的档位，§6.3：没有证据的「已确认」降为「待验证」），页面据此标「待验证」。
+    const list = (type, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(id).map(r => ({ ...decodeRow(type, r), assurance: assurance(type, r.id) }));
     return { ...p, phases: list('phase', 'seq, id'), milestones: list('milestone', 'plan_date, id'), requirements: requirementTree(id), tasks: list('task'),
       metrics: list('metric', 'code, id'), metricChecks: list('metric_check'),
       decisions: list('decision'), pendingDecisions: list('decision').filter(d => d.status === '待决策'), risks: list('risk') };
@@ -831,6 +839,17 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)),
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
+    // 迁移回填历史事件（门 B）：事件本身和它的证据在同一事务里写；不改任何对象。
+    addEvent: (projectId, { type, summary, occurredAt, targetType, targetId, by, evidence = [] }) => tx(() => {
+      must('project', projectId);
+      if (targetType) must(targetType, targetId);
+      const eventId = event({ projectId, type, summary, occurredAt, targetType, targetId, by });
+      linkAll(attach(projectId, evidence, 'event', eventId, null), eventId);
+      return eventId;
+    }),
+    transaction: fn => tx(fn),
+    // 页面「出处」：挂在这个对象（或事件）上的全部证据，含摘录（只给同源页面，智能体视图不走这里）。
+    evidenceOf: (type, id) => db.prepare('SELECT DISTINCT evidence_id FROM pm_evidence_links WHERE target_type=? AND target_id=? ORDER BY evidence_id').all(type, id).map(l => evidenceFull(l.evidence_id)),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict, previewAction, confirmAction,
     submit, submitOwner, submission, submissions, preview, confirm, reject, verifyEvidence,
     snapshot, projectSummaries, agentEvents,

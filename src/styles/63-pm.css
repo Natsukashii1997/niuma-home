@@ -1,0 +1,56 @@
+/* 项目状态中心 #/pm（src/modules/pm/PmPage.jsx）。沿用 v2 位图风已有的卡片、数字条、阶段条、标签、表格，只补列表行、需求树和出处弹窗。 */
+.pm-home { display: flex; flex-direction: column; gap: var(--s4); }
+.pm-home > .phase-steps { margin: 0; }
+.pm-row { margin: 0; }
+/* 两栏并排等高（STYLE-GUIDE §6 ②）：栏框等高，长列表在卡内滚动，不把整页拉长。 */
+.pm-cols { display: grid; gap: var(--gap); align-items: stretch; }
+.pm-cols > .card { display: flex; flex-direction: column; min-height: 0; }
+.pm-cols > .card > .card-body { flex: 1 1 auto; max-height: 440px; overflow-y: auto; }
+
+/* 列表行：日期 → 主体 → 状态 → 档位与出处。行之间只用细线分隔（DESIGN C-05）。 */
+.pm-list { list-style: none; margin: 0; padding: 0; }
+.pm-list li { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+.pm-list li:last-child { border-bottom: 0; }
+.pm-date { flex: 0 0 auto; min-width: 44px; font-size: 12px; color: var(--muted); }
+.pm-timeline .pm-date { min-width: 84px; }
+.pm-type { flex: 0 0 72px; } /* 事件类型固定一列：回填不显示类型，其余类型的标签落在同一列 */
+.pm-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pm-main > span:first-child, .pm-main > strong { overflow-wrap: anywhere; }
+.pm-clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-tail { flex: 0 0 auto; display: inline-flex; align-items: center; gap: var(--s2); }
+.pm-tier { font-size: 11px; color: var(--muted); border: 1px dashed var(--muted); padding: 0 var(--s1); white-space: nowrap; }
+.pm-src { height: 24px; padding: 0 var(--s2); border: 1px solid var(--line); background: var(--panel); color: var(--text-2); font-size: 12px; cursor: pointer; }
+.pm-src:hover { border-color: var(--text); color: var(--text); }
+.pm-src:focus-visible, .pm-twist:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
+.pm-more { padding-top: var(--s3); }
+
+/* 需求树：模块一行一条，展开后功能点、小需求逐级缩进 16。 */
+.pm-tree, .pm-tree ul { list-style: none; margin: 0; padding: 0; }
+.pm-req-row { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+.pm-tree > li:last-child > .pm-req-row { border-bottom: 0; }
+.pm-req.depth-1 > .pm-req-row { padding-left: var(--s4); }
+.pm-req.depth-2 > .pm-req-row { padding-left: var(--s6); }
+.pm-twist { flex: 0 0 24px; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--text-2); cursor: pointer; }
+button.pm-twist:hover { background: var(--panel-soft); color: var(--text); }
+.pm-req-title.is-module { font-weight: 600; }
+
+/* 指标表：定义只露一行，悬停看全文。 */
+.pm-metrics { max-height: 640px; overflow-y: auto; border: 0; }
+.pm-metrics td .pm-clip { max-width: 440px; }
+.pm-metrics .pm-act { min-width: 0; width: 1%; white-space: nowrap; }
+
+/* 迁移入库 */
+.pm-import-note { margin: 0 0 var(--s3); }
+.pm-import .write-box { margin-top: var(--s3); }
+.pm-import-list { margin: 0; padding-left: var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
+
+/* 出处弹窗 */
+.pm-evidence { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s4); }
+.pm-evidence > li + li { padding-top: var(--s4); border-top: 1px solid var(--line); }
+.pm-ev-head { display: flex; align-items: center; gap: var(--s2); }
+.pm-ev-loc { margin: var(--s2) 0 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--s1) var(--s3); font-size: 12px; }
+.pm-ev-loc div { display: contents; }
+.pm-ev-loc dt { color: var(--muted); }
+.pm-ev-loc dd { margin: 0; overflow-wrap: anywhere; }
+.pm-ev-quote { margin: var(--s2) 0 0; padding: var(--s2) var(--s3); border-left: 4px solid var(--line); background: var(--panel-soft); white-space: pre-wrap; line-height: 1.6; }
+.pm-date.is-undated { color: var(--muted); font-style: normal; }

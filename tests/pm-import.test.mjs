@@ -1,0 +1,130 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { createServer } from 'node:http';
+import { openDb } from '../server/db.mjs';
+import { match } from '../server/http.mjs';
+import { createPmStore } from '../server/pm-store.mjs';
+import { pmRoutes } from '../server/routes/pm.mjs';
+import { buildPreview } from '../scripts/pm-migration-preview.mjs';
+
+// 门 B 迁移入库（先出页面的合并做法）：页面看入库预览 → 带指纹确认 → 两个项目入正式库；和预览的试建是同一段代码。
+const okEv = (p, extra = {}) => ({ sourceSystem: '本地文件', locator: { path: p, line: 1 }, occurredAt: '2026-11-20', excerpt: '原文', ...extra });
+const parts = () => [
+  { project: '企微侧边栏', sources: [{ name: '档案', path: '/x/档案.md' }], items: [
+    { key: 'p', object: 'project', values: { name: '企微侧边栏', kind: '功能型' }, evidence: okEv('/x/档案.md'), tier: '已确认' },
+    { key: 'ph1', object: 'phase', values: { name: 'V1.1 今日待办', seq: 1, status: '进行中' }, evidence: okEv('/x/档案.md'), tier: '待验证' },
+    { key: 'm1', object: 'requirement', values: { level: '模块', title: '学情分析' }, evidence: okEv('/x/档案.md'), tier: '待验证' },
+    { key: 'm1.f1', object: 'requirement', values: { level: '功能点', title: '画像' }, refs: { requirement: 'm1' }, evidence: okEv('/x/档案.md'), tier: '已确认' },
+    { key: 'bad', object: 'requirement', values: { level: '小需求', title: '无主' }, refs: { requirement: '不存在' }, evidence: okEv('/x/档案.md'), tier: '待验证' },
+    { key: 'e1', object: 'event', values: { type: '回填', summary: '画像上线', occurredAt: '2026-11-25' }, refs: { requirement: 'm1.f1' }, evidence: okEv('/x/卡片.json'), tier: '待验证' },
+  ], conflicts: [{ about: '班主任端开放时间', sides: [{ value: '12-31', key: 'a' }, { value: '11-25', key: 'b' }] }], unknowns: [{ about: '版本待定', why: '没排期' }] },
+  { project: '中台数据看板', sources: [], items: [
+    { key: 'M-01', object: 'metric', values: { code: '1', name: '成交金额', status: '评审中' }, evidence: okEv('/x/定稿.md'), tier: '已确认' },
+    { key: '对账:1', object: 'metric_check', values: { period: '2026-10', conclusion: '一致', diff: '0' }, refs: { metric: 'M-01' }, evidence: okEv('/x/对账.xlsx'), tier: '待验证' },
+  ], conflicts: [], unknowns: [] },
+];
+
+async function setup(t, { preview = buildPreview(parts()) } = {}) {
+  assert.ok(process.env.WORKDESK_DATA_DIR);
+  const dir = mkdtempSync(path.join(process.env.WORKDESK_DATA_DIR, 'pm-import-')), db = openDb(dir);
+  const file = path.join(dir, '迁移预览.json');
+  if (preview) writeFileSync(file, JSON.stringify(preview, null, 1));
+  const pm = createPmStore(db);
+  const routes = pmRoutes({ pm }, { importFile: file });
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const found = match(routes, req.method, url.pathname);
+    if (!found) { res.writeHead(404); return res.end('{}'); }
+    await found.handler(req, res, { params: found.params, url });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = (method, p, body) => fetch(base + p, { method, headers: { 'content-type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    .then(async r => ({ status: r.status, body: await r.json() }));
+  return { db, pm, call, file };
+}
+
+test('入库预览：没有文件时说明没有；有文件时列每个项目要建的条数、档位、冲突、未知和试建不成的条目', async t => {
+  const none = await setup(t, { preview: null });
+  assert.equal((await none.call('GET', '/api/v3/pm/import')).body.available, false);
+  const { call } = await setup(t);
+  const s = (await call('GET', '/api/v3/pm/import')).body;
+  assert.equal(s.available, true);
+  assert.match(s.token, /^[0-9a-f]{64}$/);
+  const [side, board] = s.projects;
+  assert.equal(side.project, '企微侧边栏');
+  assert.equal(side.imported, false);
+  assert.equal(side.fresh, 6);
+  assert.deepEqual(side.byObject, { event: 1, phase: 1, project: 1, requirement: 3 });
+  assert.equal(side.conflicts, 1);
+  assert.equal(side.unknowns, 1);
+  assert.ok(side.problems.some(p => p.at.endsWith('｜bad')));
+  assert.deepEqual(board.byObject, { metric: 1, metric_check: 1 });
+});
+
+test('确认入库：指纹对不上 409；对上了两个项目入库，需求树、事件挂到对象、冲突记成事件、已确认证据核实人是常浩；建不成的跳过；不重复入库', async t => {
+  const { db, pm, call } = await setup(t);
+  const s = (await call('GET', '/api/v3/pm/import')).body;
+  const stale = await call('POST', '/api/v3/pm/import/confirm', { token: 'x'.repeat(64) });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, 'PM_STALE');
+  assert.equal(pm.projects().length, 0);
+
+  const r = await call('POST', '/api/v3/pm/import/confirm', { token: s.token });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.results.map(x => x.project), ['企微侧边栏', '中台数据看板']);
+  const [side] = r.body.results;
+  assert.ok(side.problems.some(p => p.at.endsWith('｜bad')));
+  const projects = pm.projects();
+  assert.deepEqual(projects.map(p => p.name), ['企微侧边栏', '中台数据看板']);
+  const one = pm.project(projects[0].id);
+  assert.equal(one.kind, '功能型');
+  assert.equal(one.phases[0].name, 'V1.1 今日待办');
+  assert.equal(one.requirements.length, 1);
+  assert.equal(one.requirements[0].title, '学情分析');
+  assert.deepEqual(one.requirements[0].children.map(c => c.title), ['画像']);
+  // 页面标档位、点「出处」：已确认的条目档位是已确认，待验证的照旧；出处带定位和摘录。
+  const leaf = one.requirements[0].children[0];
+  assert.equal(leaf.assurance, '已确认');
+  assert.equal(one.requirements[0].assurance, '待验证');
+  assert.equal(one.phases[0].assurance, '待验证');
+  const src = (await call('GET', `/api/v3/pm/evidence?targetType=requirement&targetId=${leaf.id}`)).body;
+  assert.deepEqual(src.map(e => [e.sourceSystem, e.locator.path, e.excerpt, e.tier, e.verifiedBy]), [['本地文件', '/x/档案.md', '原文', '已确认', '常浩']]);
+  assert.equal((await call('GET', '/api/v3/pm/evidence?targetType=requirement')).status, 400);
+  const events = pm.events(projects[0].id);
+  const filled = events.find(e => e.summary === '画像上线');
+  assert.equal(filled.target_type, 'requirement');
+  assert.equal(filled.target_id, one.requirements[0].children[0].id);
+  assert.equal(filled.occurred_at.slice(0, 10), '2026-11-24'); // 北京时间 11-25 0 点
+  assert.ok(events.some(e => e.type === '冲突' && e.summary.includes('「12-31」 对 「11-25」')));
+  assert.ok(events.some(e => e.type === '回填' && e.summary.startsWith('常浩在页面确认迁移入库')));
+  const confirmed = db.prepare("SELECT verified_by, verified_at FROM pm_evidence WHERE tier='已确认'").all();
+  assert.ok(confirmed.length >= 2 && confirmed.every(e => e.verified_by === '常浩' && e.verified_at));
+  const board = pm.project(projects[1].id);
+  assert.equal(board.metrics[0].name, '成交金额');
+  assert.equal(board.metricChecks[0].metric_id, board.metrics[0].id);
+  assert.equal(board.metricChecks[0].metric_version_id, pm.metricVersions(board.metrics[0].id)[0].id);
+
+  const again = await call('POST', '/api/v3/pm/import/confirm', { token: s.token });
+  assert.equal(again.status, 409);
+  assert.equal(pm.projects().length, 2);
+  assert.ok((await call('GET', '/api/v3/pm/import')).body.projects.every(p => p.imported));
+});
+
+test('入库整批一个事务：中途出意外整批不留；单条建不成只退回那一条（保存点），其余照常', async t => {
+  const { db, pm } = await setup(t, { preview: null });
+  const before = db.prepare('SELECT COUNT(*) AS n FROM pm_events').get().n;
+  assert.throws(() => pm.transaction(() => { pm.createDirect('project', null, { name: '临时' }); throw new Error('意外'); }), /意外/);
+  assert.equal(pm.projects().length, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM pm_events').get().n, before);
+  pm.transaction(() => {
+    const p = pm.createDirect('project', null, { name: '保存点' });
+    assert.throws(() => pm.transaction(() => { pm.createDirect('requirement', p, { level: '模块', title: '会退回' }); pm.createDirect('requirement', p, { level: '模块', title: 1 }); }), /须为字符串/);
+    pm.createDirect('requirement', p, { level: '模块', title: '留下' });
+  });
+  const [p] = pm.projects();
+  assert.deepEqual(pm.project(p.id).requirements.map(r => r.title), ['留下']);
+});
