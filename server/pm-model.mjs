@@ -96,6 +96,32 @@ export const locatorKeys = source => [...(LOCATOR_KEYS[source] || []), ...(LOCAT
 export const LOCATOR_VALUE_MAX = 300;
 // 来源登记（pm_sources）的定位只给这些键。
 export const SOURCE_LOCATOR_KEYS = ['appToken', 'tableId', 'docToken', 'chatId', 'path', 'url'];
+// 定位每个键的值格式（#111 审查 NMP111-P1-03）：定位是坐标，不是原文。只限长度挡不住在合法键名下塞一句原话，
+// 所以每个键按它本身的含义收：标识符只收字母数字和 _ . : -，路径要像路径，链接要是 http(s)，行号、版本、日期只收数字和日期。
+// heading 天然是文字（取自文档标题），写入时收单行短文本，给智能体的视图一律不带它（LOCATOR_AGENT_HIDDEN）。
+// path 就是文件名，真实文件名里有中文和标点（如「，」），格式上分不出是不是原话，只收单行、带目录或扩展名的；它是本地文件证据唯一的坐标，照常给智能体。
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const CTRL_RE = /[\u0000-\u001f\u007f]/;
+const SENTENCE_RE = /[。，！？；“”]/;
+const isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+const LOCATOR_FORMATS = {
+  id: [v => typeof v === 'string' && ID_RE.test(v), '标识符（字母、数字和 _ . : -，不超过 128 位）'],
+  revision: [v => (Number.isInteger(v) && v >= 0) || (typeof v === 'string' && /^\d{1,12}$/.test(v)), '非负整数'],
+  line: [v => (Number.isInteger(v) && v > 0) || (typeof v === 'string' && /^\d{1,7}(-\d{1,7})?$/.test(v)), '正整数行号或「起-止」'],
+  date: [isDate, '合法的 YYYY-MM-DD'],
+  path: [v => typeof v === 'string' && [...v].length <= LOCATOR_VALUE_MAX && !CTRL_RE.test(v) && (v.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(v)), '文件路径（单行，带目录或扩展名）'],
+  url: [v => { if (typeof v !== 'string' || /\s/.test(v) || v.length > LOCATOR_VALUE_MAX) return false; try { return ['http:', 'https:'].includes(new URL(v).protocol); } catch { return false; } }, 'http(s) 链接'],
+  jsonPath: [v => typeof v === 'string' && v.length <= 200 && !/\s/.test(v) && !SENTENCE_RE.test(v) && (/^\$/.test(v) || /^[^!]{1,60}![A-Z]{1,3}\d+(:[A-Z]{1,3}\d+)?$/.test(v)), 'JSON 路径（$ 开头）或表格区域（工作表!A1:B2）'],
+  heading: [v => typeof v === 'string' && v.trim() !== '' && [...v].length <= 120 && !CTRL_RE.test(v), '单行标题，不超过 120 字'],
+};
+const LOCATOR_FORMAT_OF = { revision: 'revision', line: 'line', date: 'date', path: 'path', url: 'url', jsonPath: 'jsonPath', heading: 'heading' };
+// 一个定位值是否合格；返回格式说明（不合格时）或 null。
+export function locatorValueError(key, value) {
+  const [ok, desc] = LOCATOR_FORMATS[LOCATOR_FORMAT_OF[key] || 'id'];
+  return ok(value) ? null : desc;
+}
+// 给智能体的视图里不出现的定位键：天然是文字的标题。
+export const LOCATOR_AGENT_HIDDEN = ['heading'];
 
 export function typeOf(name) {
   const t = PM_TYPES[name];

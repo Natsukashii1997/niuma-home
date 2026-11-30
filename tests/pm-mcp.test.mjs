@@ -194,3 +194,85 @@ test('NMP111-P2-02：事件时间统一成 UTC，按真实时间排序和筛选�
   for (const bad of ['2026-99-99', '2026-02-30', '2026-11-29T20:00:00', '2026-11-29x', '昨天']) assert.equal((await tool('pm_events', { projectId: p2, since: bad })).status, 400, bad);
   assert.throws(() => pm.createDirect('task', p2, { title: 'x' }, { occurredAt: '2026-13-01' }), /事件发生时间不合法/);
 });
+
+test('NMP111-P1-03：合法键名下放一句原话也不收（智能体、页面、来源登记都拦）；读出时格式不对的值和标题都不给', async t => {
+  const { db, pm, tool, projectId, ms } = await setup(t);
+  const submit = (key, sourceSystem, locator) => tool('pm_update_submit', { projectId, idempotencyKey: key, items: [{ op: 'evidence', type: 'milestone', id: ms, baseVersion: 1, evidence: [{ sourceSystem, locator }] }] });
+  for (const [i, [sourceSystem, locator]] of [
+    ['飞书消息', { messageId: 'om_1', chatId: EXCERPT }], ['飞书消息', { messageId: EXCERPT }], ['飞书文档', { docToken: 'd', revision: 1, blockId: EXCERPT }],
+    ['飞书文档', { docToken: 'd', revision: '第三版' }], ['飞书多维表格', { appToken: 'a', tableId: 't', recordId: 'r', revision: 1, fieldId: EXCERPT }],
+    ['本地文件', { path: '/a.md', line: EXCERPT }], ['本地文件', { path: '/a.md', jsonPath: EXCERPT }], ['本地文件', { path: `/a.md\n${EXCERPT}`, line: 1 }],
+    ['记忆日报', { docToken: 'd', date: '昨天' }], ['常浩私聊', { messageId: 'om 1' }],
+  ].entries()) {
+    const r = await submit(`p13-${i}`, sourceSystem, locator);
+    assert.equal(r.status, 422, JSON.stringify(locator));
+    assert.match(r.body.error, /定位的值格式不对/);
+  }
+  // 真实写法照收：飞书标识、带空格和中文的绝对路径、表格区域、JSON 路径、行号区间、带问号的标题
+  for (const [i, [sourceSystem, locator]] of [
+    ['飞书消息', { messageId: 'om_x100b7fba210ad4bcdf2d6f9601236b8', chatId: 'oc_8f2a' }],
+    ['本地文件', { path: '/Users/nat/Library/Application Support/DigitalTwin/sidebar/feedback/2026-11-28.json', jsonPath: '$.ht.modules[6].feats[0]' }],
+    ['本地文件', { path: '/Users/nat/企微数字人/路觅大盘10月指标核对_旧版飞书对新版看板.xlsx', jsonPath: '逐项核对!B41:L41' }],
+    ['本地文件', { path: 'a.md', line: '12-20' }], ['记忆日报', { docToken: 'd', date: '2026-11-29', heading: '一、3. 新看板准备采用什么数据基础？' }],
+  ].entries()) assert.equal((await submit(`p13-ok-${i}`, sourceSystem, locator)).status, 200, JSON.stringify(locator));
+  // 页面（常浩）交的同样拦
+  assert.throws(() => pm.submitOwner({ projectId, idempotencyKey: 'p13-owner', items: [{ op: 'evidence', type: 'milestone', id: ms, baseVersion: 1, evidence: [{ sourceSystem: '飞书消息', locator: { messageId: 'om_1', chatId: EXCERPT } }] }] }), /定位的值格式不对/);
+  // 来源登记写入时就拦：白名单外的键、格式不对的值、空定位
+  assert.throws(() => pm.addSource(projectId, { kind: '飞书多维表格', locator: { tableId: 'tbl', note: EXCERPT } }), /来源定位只能写/);
+  assert.throws(() => pm.addSource(projectId, { kind: '飞书消息', locator: { chatId: EXCERPT } }), /来源定位的值格式不对/);
+  assert.throws(() => pm.addSource(projectId, { kind: '链接', locator: { url: 'javascript:alert(1)' } }), /来源定位的值格式不对/);
+  assert.throws(() => pm.addSource(projectId, { kind: '飞书消息', locator: {} }), /来源要写类型和定位/);
+  // 绕过写入直接改库的：合法键名下的原话、标题，读出时都不给
+  const ev = pm.addEvidence(projectId, { sourceSystem: '本地文件', locator: { path: '/a.md', heading: '已定做法' } });
+  pm.createDirect('task', projectId, { title: '带证据' }, { evidence: [{ id: ev }] });
+  db.prepare("UPDATE pm_evidence SET locator=? WHERE locator=?").run(JSON.stringify({ messageId: 'om_1', chatId: EXCERPT }), JSON.stringify({ messageId: 'om_1' }));
+  db.prepare("UPDATE pm_sources SET locator=? WHERE project_id=?").run(JSON.stringify({ tableId: 'tbl', chatId: EXCERPT }), projectId);
+  const snap = (await tool('pm_project_get', { projectId })).body.result;
+  const evs = (await tool('pm_events', { projectId })).body.result;
+  for (const out of [snap, evs]) { assert.ok(!JSON.stringify(out).includes(EXCERPT)); assert.ok(!JSON.stringify(out).includes('已定做法'), '标题不给智能体'); }
+  assert.deepEqual(snap.sources[0].locator, { tableId: 'tbl' });
+  assert.deepEqual(snap.requirements[0].children[0].dev_status.conflict.evidence.locator, { messageId: 'om_1' });
+  assert.ok(evs.some(e => e.evidence.some(x => x.sourceSystem === '本地文件' && JSON.stringify(x.locator) === JSON.stringify({ path: '/a.md' }))));
+});
+
+test('NMP111-P2-03：还有没裁定的冲突时汇总一律「待裁定」，已定部分另给 settledLabel；裁定后按常规汇总', async t => {
+  const { pm, tool, projectId } = await setup(t);
+  const src = pm.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl2' }, fields: ['dev_status'] });
+  let n = 0;
+  const build = (title, leaves) => {
+    const mod = pm.createDirect('requirement', projectId, { level: '模块', title });
+    const ids = leaves.map(spec => {
+      const id = pm.createDirect('requirement', projectId, { level: '功能点', title: `${title}-${++n}`, parent_id: mod, ...(spec.scope && { scope_status: spec.scope }) });
+      if (spec.conflict) {
+        pm.registerExternal('requirement', id, 'dev_status', src);
+        pm.syncExternal('requirement', id, 'dev_status', { value: spec.conflict[0], evidence: { sourceSystem: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl2', recordId: `r${n}`, revision: 1 } } });
+        pm.raiseConflict('requirement', id, 'dev_status', { value: spec.conflict[1], evidenceId: pm.addEvidence(projectId, { sourceSystem: '飞书消息', locator: { messageId: `om_c${n}` } }) });
+      } else if (spec.dev) pm.confirm(pm.submitOwner({ projectId, idempotencyKey: `dev-${n}`, items: [{ op: 'update', type: 'requirement', id, field: 'dev_status', value: spec.dev, baseVersion: pm.get('requirement', id).version }] }).id, { by: '常浩' });
+      return id;
+    });
+    return { mod, ids };
+  };
+  const C = { conflict: ['开发中', '已上线'] };
+  const cases = [
+    ['全部冲突', [C, C], { label: '待裁定', settledLabel: '未拆分', conflicts: 2 }],
+    ['冲突加其余已上线', [{ dev: '已上线' }, C], { label: '待裁定', settledLabel: '已上线', conflicts: 1 }],
+    ['冲突加开发中', [{ dev: '开发中' }, C], { label: '待裁定', settledLabel: '推进中', conflicts: 1 }],
+    ['冲突加不做', [{ dev: '已上线', scope: '不做' }, C], { label: '待裁定', settledLabel: '不纳入范围', conflicts: 1 }],
+    ['冲突的叶子不做', [{ dev: '已上线' }, { ...C, scope: '不做' }], { label: '已上线', conflicts: 0 }],
+  ];
+  const built = cases.map(([title, leaves]) => build(title, leaves));
+  // 人工裁定后：冲突解开，按裁定值常规汇总
+  const settledCase = build('冲突已裁定', [{ dev: '已上线' }, C]);
+  pm.settleConflict('requirement', settledCase.ids[1], 'dev_status', { externalIsRight: false, value: '已上线', reason: '常浩核实已上线', by: '常浩' });
+  const tree = (await tool('pm_project_get', { projectId })).body.result.requirements;
+  const rollup = mod => { const r = tree.find(x => x.id === mod).rollup; return { label: r.label, ...('settledLabel' in r && { settledLabel: r.settledLabel }), conflicts: r.conflicts }; };
+  cases.forEach(([title, , want], i) => assert.deepEqual(rollup(built[i].mod), want, title));
+  assert.deepEqual(rollup(settledCase.mod), { label: '已上线', conflicts: 0 }, '冲突已裁定');
+});
+
+test('NMP111-P2-04：只写日期的早年份照样合法；不存在的日期仍不收', async () => {
+  const { toInstant } = await import('../server/pm-store.mjs');
+  assert.equal(toInstant('0001-01-01'), '0000-12-31T16:00:00.000Z');
+  assert.equal(toInstant('2026-11-29'), '2026-11-28T16:00:00.000Z');
+  for (const bad of ['2026-02-30', '0000-00-00', '2026-13-01']) assert.equal(toInstant(bad), null, bad);
+});

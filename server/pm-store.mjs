@@ -4,7 +4,7 @@
 // 常浩在页面上直接改的内容也先生成一份提交（origin=page，submitOwner）当预览，再走同一个 confirm（#105）。
 import { createHash, randomBytes } from 'node:crypto';
 import { failure } from './http.mjs';
-import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, LOCATOR_VALUE_MAX, SOURCE_LOCATOR_KEYS, locatorKeys, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
+import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, SOURCE_LOCATOR_KEYS, LOCATOR_AGENT_HIDDEN, locatorKeys, locatorValueError, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = (status, message, extra) => Object.assign(failure(status, message), extra);
@@ -34,8 +34,9 @@ export function evidenceError(ev, { agent = false, owner = false } = {}) {
   if (ev.sourceSystem === '本地文件' && !LOCAL_FILE_ANCHORS.some(k => filled(loc[k]))) return `本地文件证据要写 ${LOCAL_FILE_ANCHORS.join(' / ')} 之一`;
   const extra = Object.keys(loc).filter(k => !locatorKeys(ev.sourceSystem).includes(k));
   if (extra.length) return `「${ev.sourceSystem}」证据的定位只能写 ${locatorKeys(ev.sourceSystem).join('、')}，不收 ${extra.join('、')}（原文放 excerpt）`;
-  const long = Object.entries(loc).filter(([, v]) => !(typeof v === 'number' || (typeof v === 'string' && [...v].length <= LOCATOR_VALUE_MAX)));
-  if (long.length) return `证据定位的值要是不超过 ${LOCATOR_VALUE_MAX} 字的字符串或数字：${long.map(([k]) => k).join('、')}`;
+  // 每个值按键本身的格式收（#111 审查 NMP111-P1-03）：合法键名下放一句原话也不收。
+  const bad = Object.entries(loc).map(([k, v]) => [k, locatorValueError(k, v)]).filter(([, e]) => e);
+  if (bad.length) return `证据定位的值格式不对（定位只写坐标，原文放 excerpt）：${bad.map(([k, e]) => `${k} 要是${e}`).join('；')}`;
   const tier = ev.tier ?? '待验证';
   if (!TIERS.includes(tier)) return `档位只能是：${TIERS.join(' / ')}`;
   if (agent && tier !== '待验证') return tier === '已确认' ? '「已确认」档位只由常浩在页面确认产生，智能体交的证据一律「待验证」' : '智能体交的证据一律「待验证」，不能自选档位';
@@ -49,7 +50,8 @@ export function evidenceError(ev, { agent = false, owner = false } = {}) {
 export function toInstant(value) {
   if (typeof value !== 'string') return null;
   const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (d) { const t = new Date(`${value}T00:00:00+08:00`); return t.getUTCFullYear() && new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) === value ? t.toISOString() : null; }
+  // 显式判断 Date 有效，再按日期往返校验（#111 审查 NMP111-P2-04：原来拿年份当真假，0001-01-01 换成 UTC 落到公元 0 年被误判）。
+  if (d) { const t = new Date(`${value}T00:00:00+08:00`); return !Number.isNaN(t.getTime()) && new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) === value ? t.toISOString() : null; }
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const t = new Date(value);
   if (Number.isNaN(t.getTime())) return null;
@@ -250,7 +252,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // ---------- 来源与外部权威字段（§3，v13 两种处理） ----------
   function addSource(projectId, { kind, locator, fields = [], staleDays = null }) {
     must('project', projectId);
-    if (!filled(kind) || !locator || typeof locator !== 'object') throw fail(422, '来源要写类型和定位');
+    if (!filled(kind) || !locator || typeof locator !== 'object' || Array.isArray(locator) || !Object.keys(locator).length) throw fail(422, '来源要写类型和定位');
+    // 写入时就按来源定位白名单和值格式收，不只靠读出时过滤（#111 审查 NMP111-P1-03）。
+    const extra = Object.keys(locator).filter(k => !SOURCE_LOCATOR_KEYS.includes(k));
+    if (extra.length) throw fail(422, `来源定位只能写 ${SOURCE_LOCATOR_KEYS.join('、')}，不收 ${extra.join('、')}`);
+    const bad = Object.entries(locator).map(([k, v]) => [k, locatorValueError(k, v)]).filter(([, e]) => e);
+    if (bad.length) throw fail(422, `来源定位的值格式不对：${bad.map(([k, e]) => `${k} 要是${e}`).join('；')}`);
     const id = newId('src'), at = stamp();
     db.prepare('INSERT INTO pm_sources (id,project_id,kind,locator,fields,stale_days,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run(id, projectId, kind, JSON.stringify(locator), JSON.stringify(fields), staleDays, at, at);
     return id;
@@ -649,10 +656,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
       const flat = leaves.map(l => ({ scope_status: l.scope_status, dev_status: l.dev_status.value ?? l.dev_status.ruling?.value ?? null, conflict: !!l.dev_status.conflict && !l.dev_status.ruling }));
       const counts = {}; for (const l of flat) if (l.scope_status !== '不做') { const k = l.conflict ? '冲突中' : l.dev_status ?? '未排期'; counts[k] = (counts[k] || 0) + 1; }
       const conflicts = flat.filter(l => l.conflict && l.scope_status !== '不做').length;
-      const settled = flat.filter(l => !l.conflict || l.scope_status === '不做');
-      const label = conflicts && !settled.some(l => l.scope_status !== '不做') ? '待裁定' : rollupLabel(settled);
+      // 还有没裁定的冲突时标签一律「待裁定」，已定部分的汇总另给 settledLabel（#111 审查 NMP111-P2-03：原来只要有一个已定叶子，
+      // 冲突叶子就被排除在外，A 已上线、B 冲突会标「已上线」，像是全部上线了）。
+      const settledLabel = rollupLabel(flat.filter(l => !l.conflict || l.scope_status === '不做'));
+      const label = conflicts ? '待裁定' : settledLabel;
       const { dev_status, launch_date, delivery, acceptance, ...rest } = r;
-      return { ...rest, leaf: false, children: kids, rollup: { label, counts, conflicts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
+      return { ...rest, leaf: false, children: kids, rollup: { label, ...(conflicts && { settledLabel }), counts, conflicts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
     };
     return (byParent.get('') || []).map(build);
   }
@@ -670,7 +679,8 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // ---------- 给智能体的视图（#106，规划 §6.5「字段级读取」、§6.6 快照） ----------
   // 证据只给来源、定位、链接、档位和时间，不给摘录原文。
   // 定位按来源的白名单再滤一遍（写入时已拦，读出时不只靠写入时的校验）。
-  const cleanLocator = (source, loc, keys = locatorKeys(source)) => Object.fromEntries(Object.entries(loc || {}).filter(([k, v]) => keys.includes(k) && (typeof v === 'number' || (typeof v === 'string' && [...v].length <= LOCATOR_VALUE_MAX))));
+  // 只留白名单里、格式合格的键，天然是文字的 heading 不给（#111 审查 NMP111-P1-03）。
+  const cleanLocator = (source, loc, keys = locatorKeys(source)) => Object.fromEntries(Object.entries(loc || {}).filter(([k, v]) => keys.includes(k) && !LOCATOR_AGENT_HIDDEN.includes(k) && !locatorValueError(k, v)));
   const evidenceRef = e => e && { id: e.id, sourceSystem: e.source_system, locator: cleanLocator(e.source_system, parse(e.locator)), url: e.url, tier: e.tier, occurredAt: e.occurred_at };
   const evidenceById = id => (id ? evidenceRef(db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(id)) : null);
   const eventEvidence = eventId => db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type='event' AND l.target_id=? AND l.field=''").all(eventId).map(evidenceRef);
