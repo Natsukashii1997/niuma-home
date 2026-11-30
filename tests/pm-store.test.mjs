@@ -29,6 +29,8 @@ test('表结构与登记表一致：每个字段都有列，可改的行都带 v
   for (const [type, def] of Object.entries(PM_TYPES)) {
     const cols = new Set(db.prepare(`PRAGMA table_info(${def.table})`).all().map(c => c.name));
     for (const f of Object.keys(def.fields)) assert.ok(cols.has(f), `${def.table} 缺列 ${f}`);
+    // 反过来：表里的每一列都要在登记表里（#108 发现对账的 sides / diff / tolerance 三个字段被同一行的注释吞掉，表里有列、登记表没有）
+    for (const c of cols) if (!['id', 'project_id', 'version', 'created_at', 'updated_at'].includes(c)) assert.ok(def.fields[c], `${def.table} 的列 ${c} 不在 pm-model 登记表里`);
     assert.ok(cols.has('version'), `${def.table} 缺 version`);
     if (type !== 'project') assert.ok(cols.has('project_id'));
   }
