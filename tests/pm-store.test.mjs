@@ -19,7 +19,7 @@ function setup(t) {
 const ev = (n = 1) => ({ sourceSystem: '飞书消息', locator: { messageId: `om_${n}` }, excerpt: '开发回复：已上线' });
 // 常浩核实过的证据（只有页面和迁移能直接写）。
 const verified = (n = 1) => ({ ...ev(n), tier: '已确认', verifiedBy: '常浩', verifiedAt: '2026-11-30T01:00:00Z' });
-const table = n => ({ sourceSystem: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl', recordId: `r${n}` } });
+const table = (n, revision = 1) => ({ sourceSystem: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl', recordId: `r${n}`, revision } });
 let key = 0;
 const submitOne = (store, projectId, item, extra = {}) => store.submit({ agent: 'agumon', projectId, idempotencyKey: `k-${++key}`, items: [item], ...extra });
 const confirmOne = (store, projectId, item) => store.confirm(submitOne(store, projectId, item).id, { by: '常浩' }).results[0];
@@ -114,6 +114,8 @@ test('证据门禁：定位按来源必填、不收空定位；智能体不能�
   assert.equal(evidenceError({ sourceSystem: '本地文件', locator: { path: 'a.md', heading: '已定做法' } }), null);
   assert.match(evidenceError({ ...ev(), tier: '已确认' }), /核实人和核实时间/);
   assert.match(evidenceError(verified(), { agent: true }), /只由常浩在页面确认产生/);
+  assert.match(evidenceError({ ...ev(), tier: '未知' }, { agent: true }), /不能自选档位/);
+  assert.match(evidenceError({ sourceSystem: '飞书多维表格', locator: { appToken: 'a', tableId: 't', recordId: 'r' } }), /定位缺：revision/);
   const met = store.createDirect('metric', projectId, { code: 'M01', name: '续费率', formula: 'a/b', status: '已定稿' });
   const [v1] = store.metricVersions(met);
   const reject = (item, re) => assert.throws(() => submitOne(store, projectId, item), e => e.status === 422 && re.test(e.message));
@@ -122,6 +124,8 @@ test('证据门禁：定位按来源必填、不收空定位；智能体不能�
   reject({ op: 'create', type: 'metric_check', values: { metric_id: met, conclusion: '一致' }, evidence: [{ sourceSystem: '本地文件', locator: {} }] }, /定位缺/);
   reject({ op: 'create', type: 'metric_check', values: { metric_id: met, conclusion: '一致' }, evidence: [verified()] }, /只由常浩/);
   assert.throws(() => store.createDirect('metric_check', projectId, { metric_id: met, conclusion: '一致' }), /必须至少挂一条证据/);
+  assert.throws(() => store.createDirect('metric_check', projectId, { metric_id: met, metric_version_id: v1.id, conclusion: '一致' }, { evidenceCount: 1 }), /必须至少挂一条证据/, '自报证据数量不算');
+  reject({ op: 'create', type: 'metric_check', values: { metric_id: met, conclusion: '一致' }, evidence: [{ ...ev(), tier: '未知' }] }, /不能自选档位/);
   const local = { sourceSystem: '本地文件', locator: { path: '路觅大盘10月指标核对.xlsx', line: 12 } };
   const r = confirmOne(store, projectId, { op: 'create', type: 'metric_check', values: { metric_id: met, metric_version_id: v1.id, period: '2026-10', conclusion: '一致' }, evidence: [local] });
   assert.equal(r.state, 'confirmed');
@@ -129,6 +133,8 @@ test('证据门禁：定位按来源必填、不收空定位；智能体不能�
   // 对账绑的版本必须属于这个指标
   const met2 = store.createDirect('metric', projectId, { code: 'M02', name: '到课率' });
   assert.match(confirmOne(store, projectId, { op: 'create', type: 'metric_check', values: { metric_id: met2, metric_version_id: v1.id, conclusion: '一致' }, evidence: [local] }).error, /不是指标/);
+  assert.match(confirmOne(store, projectId, { op: 'create', type: 'metric_check', values: { conclusion: '一致' }, evidence: [local] }).error, /必须写指标/);
+  assert.match(confirmOne(store, projectId, { op: 'update', type: 'metric_check', id: r.createdId, field: 'metric_version_id', value: null, baseVersion: 1 }).error, /必须写指标/);
 });
 
 test('幂等：同一个 key 同内容返回同一个提交，内容不同报 409', t => {
@@ -282,3 +288,69 @@ test('证据档位：没有证据按待验证；常浩核实后才是已确认�
   assert.equal(store.addEvidence(projectId, verified(9)).startsWith('pm-evd-'), true, '带核实人和时间的已确认证据可以直接写（页面、迁移用）');
   assert.throws(() => store.addEvidence(projectId, { ...ev(), excerpt: '字'.repeat(301) }), /300/);
 });
+
+test('证据只支撑它对应的那个值：值变了旧证据不再挂在字段上；创建、附证据、同步的证据都挂到事件；同出处不重复记', t => {
+  const { db, store, projectId } = setup(t);
+  const eventLinks = eventId => db.prepare("SELECT evidence_id FROM pm_evidence_links WHERE target_type='event' AND target_id=?").all(eventId).map(r => r.evidence_id);
+  // 创建时附的证据挂到「创建」事件
+  const met = store.createDirect('metric', projectId, { code: 'M01', name: '续费率' });
+  const [v1] = store.metricVersions(met);
+  const local = { sourceSystem: '本地文件', locator: { path: '对账.xlsx', line: 3 } };
+  const c = confirmOne(store, projectId, { op: 'create', type: 'metric_check', values: { metric_id: met, metric_version_id: v1.id, conclusion: '一致' }, evidence: [local] });
+  assert.equal(eventLinks(c.eventId).length, 1);
+  // 附证据：支撑当前值的挂字段 + 事件；证明另一个值的只挂事件
+  const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '录单', acceptance: '待验收' });
+  const e1 = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'acceptance', baseVersion: 1, evidence: [ev(1)] });
+  assert.equal(eventLinks(e1.eventId).length, 1);
+  assert.equal(store.assurance('requirement', leaf, 'acceptance'), '待验证');
+  const e2 = confirmOne(store, projectId, { op: 'evidence', type: 'requirement', id: leaf, field: 'acceptance', value: '返修', baseVersion: 1, evidence: [ev(2)] });
+  assert.equal(eventLinks(e2.eventId).length, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM pm_evidence_links WHERE target_type='requirement' AND target_id=? AND field='acceptance'").get(leaf).n, 1, '证明别的值的证据不挂字段');
+  // 值变了：旧证据不支撑新值，要证据的新值必须这次附上
+  store.verifyEvidence(eventLinks(e1.eventId)[0], { by: '常浩' });
+  assert.equal(store.assurance('requirement', leaf, 'acceptance'), '已确认');
+  assert.match(confirmOne(store, projectId, { op: 'suggest', type: 'requirement', id: leaf, field: 'acceptance', value: '已验收', baseVersion: 1 }).error, /至少挂一条证据/, '旧值的证据不算');
+  assert.equal(confirmOne(store, projectId, { op: 'update', type: 'requirement', id: leaf, field: 'acceptance', value: '返修', baseVersion: 1 }).state, 'confirmed');
+  assert.equal(store.assurance('requirement', leaf, 'acceptance'), '待验证', '旧值的已确认证据不再挂在新值上');
+  // 外部字段：已确认的 E1 → 外部值变了且没新证据 → 指针为空、档位待验证
+  const src = store.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl' }, fields: ['dev_status'] });
+  const leaf2 = store.createDirect('requirement', projectId, { level: '小需求', title: '排课' });
+  store.registerExternal('requirement', leaf2, 'dev_status', src);
+  store.syncExternal('requirement', leaf2, 'dev_status', { value: '开发中', evidence: { ...table(1), tier: '已确认', verifiedBy: '常浩', verifiedAt: '2026-11-30T01:00:00Z' } });
+  assert.equal(store.assurance('requirement', leaf2, 'dev_status'), '已确认');
+  const count = () => store.events(projectId, { targetType: 'requirement', targetId: leaf2 }).filter(e => e.type === '同步').length;
+  store.syncExternal('requirement', leaf2, 'dev_status', { value: '开发中', evidence: { ...table(1), tier: '已确认', verifiedBy: '常浩', verifiedAt: '2026-11-30T01:00:00Z' } });
+  assert.equal(count(), 1, '同一出处、值没变：不另记');
+  store.syncExternal('requirement', leaf2, 'dev_status', { value: '开发中', evidence: table(1, 2) });
+  assert.equal(count(), 2, '值没变但换了出处：记一笔');
+  assert.equal(store.events(projectId, { targetType: 'requirement', targetId: leaf2 }).at(-1).summary, '外部值没变，换了出处');
+  store.syncExternal('requirement', leaf2, 'dev_status', { value: '测试中' });
+  assert.equal(store.fieldView('requirement', leaf2, 'dev_status').externalEvidenceId, null);
+  assert.equal(store.assurance('requirement', leaf2, 'dev_status'), '待验证');
+});
+
+test('外部来源登记：来源要同项目且负责这个字段；需求上只登记叶子字段、目标得是叶子；登记过的叶子不能改成模块；任务只能关联一个对象', t => {
+  const { store, projectId } = setup(t);
+  const other = store.createDirect('project', null, { name: '中台数据看板', kind: '指标型' });
+  const srcA = store.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl' }, fields: ['dev_status'] });
+  const srcB = store.addSource(other, { kind: '飞书多维表格', locator: { appToken: 'app2', tableId: 'tbl2' }, fields: ['dev_status'] });
+  const leaf = store.createDirect('requirement', projectId, { level: '小需求', title: '录单' });
+  const mod = store.createDirect('requirement', projectId, { level: '模块', title: '今日待办' });
+  const parent = store.createDirect('requirement', projectId, { level: '功能点', title: '有子项' });
+  store.createDirect('requirement', projectId, { level: '小需求', title: '子', parent_id: parent });
+  assert.throws(() => store.registerExternal('requirement', leaf, 'dev_status', srcB), /不属于这个对象所在的项目/);
+  assert.throws(() => store.registerExternal('requirement', leaf, 'launch_date', srcA), /没有登记负责字段 launch_date/);
+  assert.throws(() => store.registerExternal('requirement', leaf, 'nope', srcA), /没有可登记外部来源的字段/);
+  const srcT = store.addSource(projectId, { kind: '飞书多维表格', locator: { appToken: 'app', tableId: 'tbl' }, fields: ['dev_status', 'title'] });
+  assert.throws(() => store.registerExternal('requirement', leaf, 'title', srcT), /只有叶子字段/);
+  assert.throws(() => store.registerExternal('requirement', mod, 'dev_status', srcA), /不是叶子需求/);
+  assert.throws(() => store.registerExternal('requirement', parent, 'dev_status', srcA), /不是叶子需求/);
+  store.registerExternal('requirement', leaf, 'dev_status', srcA);
+  assert.match(confirmOne(store, projectId, { op: 'update', type: 'requirement', id: leaf, field: 'level', value: '模块', baseVersion: 1 }).error, /登记了外部来源/);
+  const req = store.createDirect('requirement', projectId, { level: '小需求', title: '排课' });
+  const m = store.createDirect('milestone', projectId, { name: '上线' });
+  assert.throws(() => store.createDirect('task', projectId, { title: 't', requirement_id: req, milestone_id: m }), /只能关联一个/);
+  const task = store.createDirect('task', projectId, { title: 't', requirement_id: req });
+  assert.match(confirmOne(store, projectId, { op: 'update', type: 'task', id: task, field: 'milestone_id', value: m, baseVersion: 1 }).error, /只能关联一个/);
+});
+

@@ -77,7 +77,7 @@ export const SOURCE_SYSTEMS = ['飞书消息', '飞书文档', '飞书多维表�
 export const LOCATOR_KEYS = {
   飞书消息: ['messageId'],
   飞书文档: ['docToken', 'revision'],
-  飞书多维表格: ['appToken', 'tableId', 'recordId'],
+  飞书多维表格: ['appToken', 'tableId', 'recordId', 'revision'], // revision：读到这条记录时的表版本
   牛马之家确认: ['submissionItemId'],
   常浩私聊: ['messageId'],
   本地文件: ['path'],
