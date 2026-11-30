@@ -9,106 +9,206 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { readSidebarTables, mapSidebar } from '../server/pm-sidebar-feishu.mjs';
-import { evidenceError } from '../server/pm-store.mjs';
-import { PM_TYPES, fieldError } from '../server/pm-model.mjs';
+import { evidenceError, createPmStore } from '../server/pm-store.mjs';
+import { PM_TYPES, EVENT_TYPES, OWNER, fieldError } from '../server/pm-model.mjs';
+import { openDb } from '../server/db.mjs';
 
 const OBJECTS = [...Object.keys(PM_TYPES), 'event'];
+const TIERS = ['已确认', '待验证', '未知'];
 const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+// 飞书模块名带编号前缀（「M1 学情分析」），对名时去掉。
+const norm = t => String(t ?? '').replace(/^[A-Z]\d+(?:-\d+)*\s*/, '').replace(/[\s，,。.、（）()「」“”"'：:；;/／+＋·-]/g, '').toLowerCase();
+const isModule = it => it.values?.level === '模块';
 
-// 一份清单（飞书映射结果或 Claude 整理的）里的条目先查格式：对象类型、字段与取值、证据定位。不合格的不丢，列进 problems。
-function check(list, project) {
+// 一份清单里的条目先查格式：对象类型、字段与取值、事件类型、证据定位、档位。证据按门 B 的口径查：常浩在页面确认入库（owner），
+// 证据档位就是条目档位，「已确认」的核实人和时间在确认那一刻由服务端记，不要求清单里带（#112 审查 NMP112-P2-03）。
+function check(items, project) {
   const problems = [];
-  for (const it of list.items) {
+  for (const it of items) {
     const at = `${project}｜${it.key}`;
     if (!it.key) problems.push({ at, problem: '没有自然键' });
     if (!OBJECTS.includes(it.object)) { problems.push({ at, problem: `没有这类对象：${it.object}` }); continue; }
-    if (it.object !== 'event') for (const [k, v] of Object.entries(it.values || {})) { const err = fieldError(it.object, k, v); if (err) problems.push({ at, problem: err }); }
-    const err = evidenceError(it.evidence, { agent: false });
+    if (it.object === 'event') { if (!EVENT_TYPES.includes(it.values?.type)) problems.push({ at, problem: `没有这类事件：${it.values?.type}` }); }
+    else for (const [k, v] of Object.entries(it.values || {})) { const err = fieldError(it.object, k, v); if (err) problems.push({ at, problem: err }); }
+    if (!TIERS.includes(it.tier)) problems.push({ at, problem: `档位不对：${it.tier}` });
+    if (it.evidence?.tier !== undefined && it.evidence.tier !== it.tier) problems.push({ at, problem: `条目档位「${it.tier}」和证据档位「${it.evidence.tier}」不一致` });
+    const err = evidenceError({ ...it.evidence, tier: it.tier }, { agent: false, owner: true });
     if (err) problems.push({ at, problem: `证据：${err}` });
-    if (!['已确认', '待验证', '未知'].includes(it.tier)) problems.push({ at, problem: `档位不对：${it.tier}` });
   }
-  const keys = list.items.map(i => i.key), dup = keys.filter((k, i) => keys.indexOf(k) !== i);
+  const keys = items.map(i => i.key), dup = keys.filter((k, i) => keys.indexOf(k) !== i);
   for (const k of new Set(dup)) problems.push({ at: `${project}｜${k}`, problem: '自然键重复' });
   return problems;
 }
 
-// 跨来源对名（企微侧边栏）：飞书功能清单是需求的权威来源；别的来源（功能全景卡片、反馈存档等）里同一个需求换了写法也会再出一条。
-// 名字去掉空白和标点后完全一样的，记 sameAs 指向飞书那条（入库时只作补充证据，不重复建）；字很像但不一样的列成「可能是同一条」请常浩判断。
-// 飞书模块名带编号前缀（「M1 学情分析」），对名时去掉。
-const norm = t => String(t ?? '').replace(/^[A-Z]\d+(?:-\d+)*\s*/, '').replace(/[\s，,。.、（）()「」“”"'：:；;/／+＋·-]/g, '').toLowerCase();
+// 跨来源对名（企微侧边栏）：飞书功能清单是需求的权威来源；别的来源里同一个需求换了写法也会再出一条。
+// 只在同一层级里对（模块对模块，功能点 / 小需求对功能点 / 小需求）：去掉编号前缀、空白、标点后同名且只有一条的记 sameAs（只作补充证据，不重复建）；
+// 同名有多条、或字很像的，列成「可能是同一条」请常浩判断，不自动选（NMP112-P2-04）。
 const grams = t => { const n = norm(t), out = new Set(); for (let i = 0; i < n.length - 1; i++) out.add(n.slice(i, i + 2)); return out; };
 const dice = (a, b) => { const x = grams(a), y = grams(b); if (!x.size || !y.size) return 0; let hit = 0; for (const g of x) if (y.has(g)) hit++; return (2 * hit) / (x.size + y.size); };
 export function linkSameRequirements(items, { threshold = 0.6 } = {}) {
   const feishu = items.filter(i => i.object === 'requirement' && i.key.startsWith('飞书'));
-  const byTitle = new Map(feishu.map(i => [norm(i.values.title), i.key]));
   const same = [], possible = [];
   for (const it of items) {
     if (it.object !== 'requirement' || it.key.startsWith('飞书')) continue;
-    const hit = byTitle.get(norm(it.values.title));
-    if (hit) { it.sameAs = hit; same.push({ key: it.key, sameAs: hit }); continue; }
-    const candidates = feishu.map(f => ({ key: f.key, title: f.values.title, score: Math.round(dice(it.values.title, f.values.title) * 100) / 100 }))
-      .filter(c => c.score >= threshold).sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1)).slice(0, 3);
-    if (candidates.length) possible.push({ key: it.key, title: it.values.title, candidates });
+    const pool = feishu.filter(f => isModule(f) === isModule(it));
+    const hits = pool.filter(f => norm(f.values.title) === norm(it.values.title));
+    if (hits.length === 1) { it.sameAs = hits[0].key; same.push({ key: it.key, sameAs: hits[0].key }); continue; }
+    const candidates = (hits.length ? hits.map(f => ({ key: f.key, title: f.values.title, score: 1 }))
+      : pool.map(f => ({ key: f.key, title: f.values.title, score: Math.round(dice(it.values.title, f.values.title) * 100) / 100 })).filter(c => c.score >= threshold))
+      .sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1)).slice(0, 3);
+    if (candidates.length) possible.push({ key: it.key, title: it.values.title, ...(hits.length > 1 && { why: `飞书里同名的有 ${hits.length} 条` }), candidates });
   }
   return { same, possible };
 }
 
+// 引用解析（NMP112-P1-01）：refs 里的值是同一项目某条的自然键就直接认；Claude 清单里需求的上级常写成名字（「学情分析」），
+// 按名字在需求里找：自然键路径上的上级优先，其次同一来源文件里唯一对上的，再次全项目唯一对上的；对上多条或一条都没有，列成问题，不猜。
+const PARENT_REFS = ['parent', 'requirement'];
+function resolveRefs(items, project) {
+  const byKeyMap = new Map(items.map(i => [i.key, i])), problems = [];
+  const reqs = items.filter(i => i.object === 'requirement');
+  const pathOf = i => i.evidence?.locator?.path ?? null;
+  for (const it of items) {
+    it.resolved = {};
+    for (const [name, v] of Object.entries(it.refs || {})) {
+      const list = [].concat(v).filter(x => x != null && x !== '');
+      const out = [];
+      for (const x of list) {
+        if (byKeyMap.has(x)) { out.push(x); continue; }
+        if (PARENT_REFS.includes(name)) {
+          // 自然键带 JSON 路径的（如 …#$.sales.modules[0].feats[0].kids[1]），上级就是路径更短、又是它前缀的那条，最可靠；
+          // 其次同一来源文件里唯一同名的，再次全项目唯一同名的。已经和飞书对上的（sameAs）都换成飞书那条，几条落到同一条就不算歧义。
+          const eff = r => (r.sameAs ? byKeyMap.get(r.sameAs) : r);
+          const titled = reqs.filter(r => r !== it && norm(r.values.title) === norm(x));
+          const ancestor = titled.filter(r => it.key.startsWith(`${r.key}.`)).sort((m, n) => n.key.length - m.key.length).slice(0, 1).map(eff);
+          const seen = new Set();
+          const named = titled.map(eff).filter(r => r !== it && !seen.has(r.key) && seen.add(r.key));
+          const local = named.filter(r => pathOf(r) && pathOf(r) === pathOf(it));
+          const pick = ancestor.length ? ancestor : local.length === 1 ? local : named.length === 1 ? named : null;
+          if (pick) { out.push(pick[0].key); continue; }
+          problems.push({ at: `${project}｜${it.key}`, problem: named.length ? `引用「${x}」对上 ${named.length} 条需求，不知道是哪条` : `引用「${x}」找不到对应的需求` });
+          continue;
+        }
+        problems.push({ at: `${project}｜${it.key}`, problem: `引用 ${name}「${x}」找不到对应的条目` });
+      }
+      it.resolved[name] = Array.isArray(v) ? out : out[0] ?? null;
+    }
+  }
+  return problems;
+}
+
+// 试入库（NMP112-P1-01）：在临时库里按真实服务层（pm-store 的 createDirect：字段、引用、需求树、交叉校验、要证据的取值都查）
+// 把这个项目的条目建一遍，建不成的列成问题。和门 B 同一条入库路径，不另写一套规则；临时库用完就删，不碰正式库。
+// 事件不是对象，只查事件类型；和飞书对上（sameAs）的不重复建，引用它的改指向飞书那条。外部权威字段按原值一起写进去，好让叶子规则也查到。
+const ORDER = ['phase', 'milestone', 'requirement', 'metric', 'metric_check', 'task', 'decision', 'risk'];
+function dryRun(part) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pm-dryrun-')), db = openDb(dir), problems = [];
+  try {
+    const pm = createPmStore(db);
+    const items = part.items, byKeyMap = new Map(items.map(i => [i.key, i]));
+    const eff = k => (k && byKeyMap.get(k)?.sameAs) || k;
+    const at = it => `${part.project}｜${it.key}`;
+    const evidence = it => [{ ...it.evidence, tier: it.tier, ...(it.tier === '已确认' && { verifiedBy: OWNER, verifiedAt: new Date(0).toISOString() }) }];
+    const proj = items.find(i => i.object === 'project');
+    const projectId = pm.createDirect('project', null, { name: part.project, ...(proj?.values || {}) }, proj ? { evidence: evidence(proj) } : {});
+    const ids = new Map(), failed = new Set();
+    const ref = (it, name) => { const k = eff(it.resolved?.[name]); if (!k) return null; if (failed.has(k)) throw Object.assign(new Error(`依赖的「${k}」没建成`), { status: 424 }); return ids.get(k) ?? null; };
+    const values = it => {
+      const v = { ...it.values };
+      for (const k of Object.keys(v)) if (v[k] === null) delete v[k];
+      if (it.object === 'requirement') { const parent = ref(it, 'parent') ?? ref(it, 'requirement'); if (parent) v.parent_id = parent; for (const [f, x] of Object.entries(it.external || {})) if (x.value != null) v[f] = x.value; }
+      if (it.object === 'milestone') { const ph = ref(it, 'phase'); if (ph) v.phase_id = ph; }
+      if (it.object === 'task') { const r = ref(it, 'requirement'), m = ref(it, 'milestone'); if (r) v.requirement_id = r; if (m) v.milestone_id = m; }
+      if (it.object === 'metric_check') { const m = ref(it, 'metric'); if (m) { v.metric_id = m; v.metric_version_id = pm.metricVersions(m)[0]?.id; } }
+      return v;
+    };
+    const create = it => {
+      try { ids.set(it.key, pm.createDirect(it.object, projectId, values(it), { evidence: evidence(it) })); }
+      catch (e) { if (!e.status) throw e; failed.add(it.key); problems.push({ at: at(it), problem: `试入库失败：${e.message}` }); }
+    };
+    for (const type of ORDER) {
+      let todo = items.filter(i => i.object === type && !i.sameAs);
+      if (type !== 'requirement') { todo.forEach(create); continue; }
+      // 需求按上级先建：一轮建不动（上级没建、也没失败）的就是引用成环或悬空。
+      while (todo.length) {
+        const ready = todo.filter(it => { const k = eff(it.resolved?.parent ?? it.resolved?.requirement); return !k || ids.has(k) || failed.has(k) || !byKeyMap.has(k); });
+        if (!ready.length) { for (const it of todo) { failed.add(it.key); problems.push({ at: at(it), problem: '试入库失败：上级需求引用成环' }); } break; }
+        ready.forEach(create);
+        todo = todo.filter(it => !ready.includes(it));
+      }
+    }
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  return problems;
+}
+
 // parts：[{ project, sources, items, conflicts, unknowns, questions?, valueMaps? }]
-export function buildPreview(parts) {
+export function buildPreview(parts, { tryImport = true } = {}) {
   const projects = parts.map(p => {
     const items = [...p.items].map(i => ({ ...i })).sort(byKey);
-    return { project: p.project, sources: p.sources, items, matches: linkSameRequirements(items),
-      conflicts: p.conflicts || [], unknowns: p.unknowns || [], questions: p.questions || [], valueMaps: p.valueMaps || {},
-      problems: check(p, p.project) };
+    const matches = linkSameRequirements(items);
+    const problems = [...check(items, p.project), ...resolveRefs(items, p.project)];
+    const out = { project: p.project, sources: p.sources, items, matches, conflicts: p.conflicts || [], unknowns: p.unknowns || [], questions: p.questions || [], valueMaps: p.valueMaps || {} };
+    out.problems = [...problems, ...(tryImport ? dryRun(out) : [])];
+    return out;
   });
-  return { note: '迁移预览：只出报告，不入库，不建提交；入库在门 B 由常浩在页面确认', projects };
+  return { note: '迁移预览：只出报告，不入库，不建提交；入库在门 B 由常浩在页面确认。条目都在临时库里按真实服务层试建过一遍，建不成的列在「格式与入库问题」', projects };
 }
 
 const countBy = (list, f) => list.reduce((m, x) => ((m[f(x)] = (m[f(x)] || 0) + 1), m), {});
 const fmtCounts = c => Object.entries(c).sort().map(([k, n]) => `${k} ${n}`).join('、') || '无';
-const sourceOf = it => {
-  const l = it.evidence?.locator || {};
-  return it.key.startsWith('飞书') ? it.key.split(':')[0] : l.path ? path.basename(l.path) : '未知来源';
-};
+// 归属来源（NMP112-P2-02）：飞书条目按自然键前缀；清单条目按证据路径；冲突、未知写了 source 就用它，否则按文字里出现的来源文件名找。
+const OTHER = '（跨来源或没写来源）';
+function attribution(sources) {
+  // 清单里来源的「路径」常是描述（「progress/2026-11-18、2026-11-24；drafts/…」），拆出里面的文件名、目录名逐个比。
+  const pieces = t => String(t ?? '').split(/[、；;，,\s（）()]+/).filter(x => /[/.]/.test(x) && x.length > 3).flatMap(x => [x, path.basename(x)]).filter(x => x.length > 3);
+  const tokens = sources.map(s => ({ name: s.name, marks: [...new Set([s.name, s.path, ...pieces(s.path), ...pieces(s.name)].filter(m => m && m.length > 3))] }));
+  const find = text => tokens.find(t => t.marks.some(m => String(text).includes(m)))?.name ?? OTHER;
+  return {
+    item: it => (it.key.startsWith('飞书') ? it.key.split(':')[0] : find(`${it.evidence?.locator?.path ?? ''} ${it.key}`)),
+    note: x => x.source ?? find(JSON.stringify(x)),
+  };
+}
 
 export function renderReport(preview, { generatedAt }) {
-  const out = [`# 项目回填 · 迁移预览与差异报告`, '', `生成时间：${generatedAt}。${preview.note}。`, ''];
+  const out = [`# 项目回填 · 迁移预览与差异报告`, '', `生成时间：${generatedAt}（只有迁移预览.json 保证同一输入逐字节一致，本报告带生成时间）。${preview.note}。`, ''];
   const total = preview.projects.reduce((n, p) => n + p.items.length, 0);
-  out.push('## 总数', '', '| 项目 | 条目 | 其中新增 | 和飞书对上的需求 | 可能是同一条 | 按对象（新增） | 冲突 | 未知 | 要常浩定的规则 | 格式问题 |', '|---|---|---|---|---|---|---|---|---|---|');
+  out.push('## 总数', '', '| 项目 | 条目 | 其中新增 | 和飞书对上的需求 | 可能是同一条 | 按对象（新增） | 冲突 | 未知 | 要常浩定的规则 | 格式与入库问题 |', '|---|---|---|---|---|---|---|---|---|---|');
   for (const p of preview.projects) {
     const fresh = p.items.filter(i => !i.sameAs);
     out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
   }
   out.push('', `合计 ${total} 条。牛马之家里两个项目还没有任何记录，没对上飞书的都算新增；对上的只作同一需求的补充证据。档位：${fmtCounts(countBy(preview.projects.flatMap(p => p.items), i => i.tier))}。`, '');
   for (const p of preview.projects) {
-    out.push(`## ${p.project}`, '', '### 逐来源', '', '| 来源 | 读到的版本 / 截至 | 读取 | 条目（按对象） |', '|---|---|---|---|');
-    const items = countBy(p.items, sourceOf);
-    for (const s of p.sources) {
-      const name = s.name, mine = p.items.filter(i => sourceOf(i) === name || (s.path && path.basename(s.path) === sourceOf(i)));
-      out.push(`| ${name} | ${s.version ?? '未知'} | ${s.read ?? '未知'} | ${mine.length ? fmtCounts(countBy(mine, i => i.object)) : `${s.itemCount ?? s.rowCount ?? 0} 条原始记录，未单独计数`} |`);
+    const a = attribution(p.sources);
+    out.push(`## ${p.project}`, '', '### 逐来源', '', '| 来源 | 读到的版本 / 截至 | 读取 | 原始读取 | 映射出的条目（按对象） | 冲突 | 未知 |', '|---|---|---|---|---|---|---|');
+    const itemsBy = countBy(p.items, a.item), conflictsBy = countBy(p.conflicts, a.note), unknownsBy = countBy(p.unknowns, a.note);
+    const rows = [...p.sources.map(s => s.name), ...(itemsBy[OTHER] || conflictsBy[OTHER] || unknownsBy[OTHER] ? [OTHER] : [])];
+    for (const name of rows) {
+      const s = p.sources.find(x => x.name === name) || {};
+      const mine = p.items.filter(i => a.item(i) === name);
+      out.push(`| ${name} | ${s.version ?? '—'} | ${s.read ?? '—'} | ${s.rowCount ?? s.itemCount ?? '—'} | ${mine.length ? `${mine.length}：${fmtCounts(countBy(mine, i => i.object))}` : '0'} | ${conflictsBy[name] || 0} | ${unknownsBy[name] || 0} |`);
     }
-    const listed = new Set(p.sources.flatMap(s => [s.name, s.path && path.basename(s.path)]));
-    const extra = Object.keys(items).filter(k => !listed.has(k));
-    if (extra.length) out.push('', `另有条目的证据指向：${extra.map(k => `${k}（${items[k]}）`).join('、')}。`);
     if (p.questions.length || Object.keys(p.valueMaps).length || p.matches.possible.length) {
       out.push('', '### 要常浩定的映射规则', '');
       for (const q of p.questions) {
         out.push(`- **${q.about}**`, `  - 涉及：${q.affected.join('；')}`, `  - 选项：${q.options.map((o, i) => `${i + 1}. ${o}`).join('；')}`, `  - 推荐：${q.recommendation}`);
       }
       if (p.matches.possible.length) {
-        out.push(`- **${p.matches.possible.length} 条需求和飞书功能清单的某条名字很像但不完全一样**，是不是同一条要常浩判断（推荐：逐条看，是同一条就并到飞书那条，不重复建）：`);
-        for (const m of p.matches.possible) out.push(`  - 「${m.title}」（${m.key}）≈ ${m.candidates.map(c => `「${c.title}」${c.score}`).join('、')}`);
+        out.push(`- **${p.matches.possible.length} 条需求和飞书功能清单同一层级里的某条名字很像、或同名有多条**，是不是同一条要常浩判断（推荐：逐条看，是同一条就并到飞书那条，不重复建；模块和功能点之间不自动对）：`);
+        for (const m of p.matches.possible) out.push(`  - 「${m.title}」（${m.key}）≈ ${m.candidates.map(c => `「${c.title}」${c.score}`).join('、')}${m.why ? `（${m.why}）` : ''}`);
       }
       if (Object.keys(p.valueMaps).length) out.push(`- **推断出来的取值对应**（预览里先按这样映射，确认或改掉再入库）：${Object.entries(p.valueMaps).map(([k, n]) => `${k}（${n} 条）`).join('；')}`);
     }
     out.push('', `### 冲突（${p.conflicts.length}，两边都保留，没有挑）`, '');
-    for (const c of p.conflicts) out.push(`- ${c.about}：${c.sides.map(s => `「${typeof s.value === 'string' ? s.value : JSON.stringify(s.value)}」（${s.key}）`).join(' 对 ')}${c.note ? `。${c.note}` : ''}`);
+    for (const c of p.conflicts) out.push(`- 〔${a.note(c)}〕${c.about}：${c.sides.map(s => `「${typeof s.value === 'string' ? s.value : JSON.stringify(s.value)}」（${s.key}）`).join(' 对 ')}${c.note ? `。${c.note}` : ''}`);
     if (!p.conflicts.length) out.push('- 无');
     out.push('', `### 未知（${p.unknowns.length}）`, '');
-    for (const u of p.unknowns) out.push(`- ${u.about}：${u.why}`);
+    for (const u of p.unknowns) out.push(`- 〔${a.note(u)}〕${u.about}：${u.why}`);
     if (!p.unknowns.length) out.push('- 无');
-    out.push('', `### 格式问题（${p.problems.length}）`, '');
+    out.push('', `### 格式与入库问题（${p.problems.length}）`, '');
     for (const x of p.problems) out.push(`- ${x.at}：${x.problem}`);
     if (!p.problems.length) out.push('- 无');
     out.push('');

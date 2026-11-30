@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readBaseTable, readSidebarTables, mapSidebar, SIDEBAR_BASE } from '../server/pm-sidebar-feishu.mjs';
-import { buildPreview, renderReport } from '../scripts/pm-migration-preview.mjs';
+import { buildPreview, renderReport, linkSameRequirements } from '../scripts/pm-migration-preview.mjs';
 
 // 门 A5 迁移预览（#108）：飞书三张表只读读取（翻页读到底、读不全整张失败）、按自然键映射、和 Claude 整理的清单合成预览与差异报告。
 const FIELDS = ['编号', '功能点', '功能说明', '所属模块', '父记录', '开发状态', '实际上线日期', '计划上线', '版本', '上线验收', '业务线'];
@@ -139,4 +139,113 @@ test('跨来源对名：别的来源里和飞书功能清单同名的需求记 s
   const md = renderReport(buildPreview([{ project: '企微侧边栏', sources: [], items, conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
   assert.match(md, /\| 企微侧边栏 \| 6 \| 5 \| 1 \| 1 \|/);
   assert.match(md, /「学员画像在侧边栏展示」（b）≈ 「学员画像侧边栏展示」/);
+});
+
+// ---------- #112 第 1 轮审查返修的回归测试 ----------
+const PLAN_FIELDS = ['事项', '状态', '类型', '完成日期', '关联功能点'];
+const FB_FIELDS = ['反馈内容', '处理状态', '涉及功能点', '提出日期'];
+const tablePages = (byTable) => async (cmd, args) => ({ stdout: byTable[args[args.indexOf('--table-id') + 1]]() });
+
+test('NMP112-P1-02 / P2-01：缺必要列整张表失败、缺可选列只提醒；表版本不是正整数整张失败', async () => {
+  const T = SIDEBAR_BASE.tables;
+  const noParent = FIELDS.filter(f => f !== '父记录');
+  const r = await readSidebarTables({ run: tablePages({
+    [T.功能清单]: () => page([rec('a')], { fields: noParent }),
+    [T.推进计划]: () => page([{ id: 'p', 事项: 'x' }], { fields: PLAN_FIELDS }),
+    [T.使用反馈]: () => page([{ id: 'u', 反馈内容: 'x' }], { fields: FB_FIELDS }) }) });
+  assert.equal(r.tables.功能清单.ok, false);
+  assert.match(r.tables.功能清单.error, /缺必要列：父记录/);
+  assert.equal(r.tables.推进计划.ok, true);
+  assert.deepEqual(r.tables.推进计划.warnings, ['缺可选列「产出 / 完成标志」，相关内容留空', '缺可选列「备注」，相关内容留空']);
+  for (const [name, col] of [['推进计划', '关联功能点'], ['功能清单', '版本']]) {
+    const fields = (name === '推进计划' ? PLAN_FIELDS : FIELDS).filter(f => f !== col);
+    const one = await readSidebarTables({ run: async () => ({ stdout: page([{ id: 'x' }], { fields }) }) });
+    assert.match(one.tables[name].error, new RegExp(`缺必要列：${col}`));
+  }
+  for (const rev of [null, '', 'v1', 0, 1.5]) await assert.rejects(readBaseTable('app', 't', { run: fakeRun(() => page([rec('a')], { rev })).run }), /表版本不是正整数/, String(rev));
+});
+
+test('NMP112-P1-01 / P1-03 / P2-06：关联不存在的功能点不建引用；功能清单没读到时关联都列未知；编号重复不挂反馈；任务「延期」不丢；父级只有上线验收也交常浩定', () => {
+  const r = raw();
+  r.tables.推进计划.rows.push({ id: 'p4', 事项: '排课改版', 类型: ['开发迭代'], 状态: ['延期'], 关联功能点: [{ id: 'recGone' }] });
+  r.tables.使用反馈.rows.push({ id: 'u3', 反馈内容: '没写编号', 处理状态: ['待处理'], 涉及功能点: '整体' });
+  r.tables.功能清单.rows.push({ id: 'recE', 编号: 'M2-01', 功能点: '重复编号', 所属模块: ['M2 今日待办'], 开发状态: ['开发中'] });
+  r.tables.使用反馈.rows.push({ id: 'u4', 反馈内容: '挂 M2-01', 处理状态: ['待处理'], 涉及功能点: 'M2-01 待办' });
+  r.tables.功能清单.rows[0].开发状态 = null; r.tables.功能清单.rows[0].实际上线日期 = null; // 父级只剩上线验收
+  const m = mapSidebar(r);
+  const task = m.items.find(i => i.key === '飞书推进计划:tblP:p4');
+  assert.equal(task.values.status, undefined);
+  assert.match(task.note, /飞书状态「延期」/);
+  assert.equal(task.refs.requirement, null);
+  assert.ok(m.unknowns.some(u => /（任务）状态「延期」/.test(u.about) && u.source === '飞书推进计划'));
+  assert.ok(m.unknowns.some(u => /recGone 不在功能清单里/.test(u.about)));
+  assert.ok(m.unknowns.some(u => /没写能认出的功能点编号/.test(u.about)));
+  assert.equal(m.items.find(i => i.key === '飞书使用反馈:tblU:u4').refs.requirement, null);
+  assert.ok(m.conflicts.some(c => /编号 M2-01 有 2 条记录/.test(c.about) && c.source === '飞书功能清单'));
+  assert.match(m.questions[0].affected[0], /M1-01「学情分析」验收：未验收/);
+  assert.match(m.questions[0].options[0], /「<父级自然键>:基础版」/);
+  const lost = raw(); lost.tables.功能清单 = { tableId: 'tblF', ok: false, error: '缺必要列：父记录' };
+  const m2 = mapSidebar(lost);
+  assert.deepEqual(m2.items.find(i => i.key === '飞书推进计划:tblP:p2').refs.requirements, []);
+  assert.ok(m2.unknowns.some(u => /功能清单没读到/.test(u.why)));
+});
+
+const okEv = path => ({ sourceSystem: '本地文件', locator: { path, line: 1 } });
+const table = n => ({ sourceSystem: '飞书多维表格', locator: { appToken: 'a', tableId: 't', recordId: `r${n}`, revision: 1 } });
+test('NMP112-P1-01 / P2-03：预检解析引用（自然键、按路径找上级、歧义、找不到），在临时库里按真实服务层试建；证据按页面确认口径查', () => {
+  const items = [
+    { key: '飞书功能清单:t:模块:M1 学情分析', object: 'requirement', values: { level: '模块', title: 'M1 学情分析' }, evidence: table(1), tier: '待验证' },
+    { key: 'f.json#$.a[0]', object: 'requirement', values: { level: '模块', title: '学情分析' }, evidence: okEv('/x/f.json'), tier: '待验证' },
+    { key: 'f.json#$.a[0].feats[0]', object: 'requirement', values: { level: '功能点', title: '画像' }, refs: { requirement: '学情分析' }, evidence: okEv('/x/f.json'), tier: '已确认' },
+    { key: 'f.json#$.b[0]', object: 'requirement', values: { level: '模块', title: '待办' }, evidence: okEv('/x/f.json'), tier: '待验证' },
+    { key: 'f.json#$.c[0]', object: 'requirement', values: { level: '模块', title: '待办' }, evidence: okEv('/x/f.json'), tier: '待验证' },
+    { key: 'g.md#1', object: 'requirement', values: { level: '小需求', title: '提速' }, refs: { requirement: '待办' }, evidence: okEv('/x/g.md'), tier: '待验证' },
+    { key: 'g.md#2', object: 'requirement', values: { level: '小需求', title: '无主' }, refs: { requirement: '不存在' }, evidence: okEv('/x/g.md'), tier: '待验证' },
+    { key: 'M-01', object: 'metric', values: { code: 'M-01', name: '新签', status: '已定稿' }, evidence: okEv('/x/m.md'), tier: '已确认' },
+    { key: '对账:M-01', object: 'metric_check', values: { period: '2026-10', conclusion: '一致', sides: [{ side: '旧', value: 1 }], diff: '0' }, refs: { metric: 'M-01' }, evidence: okEv('/x/k.xlsx'), tier: '待验证' },
+    { key: '对账:M-99', object: 'metric_check', values: { period: '2026-10', conclusion: '一致' }, refs: { metric: 'M-99' }, evidence: okEv('/x/k.xlsx'), tier: '待验证' },
+    { key: 'd1', object: 'decision', values: { status: '已决定', question: 'Q', decision: '做' }, evidence: okEv('/x/d.md'), tier: '已确认' },
+    { key: 'e1', object: 'event', values: { type: '闲聊', summary: 'x' }, evidence: okEv('/x/e.md'), tier: '待验证' },
+    { key: 'e2', object: 'event', values: { type: '回填', summary: 'x' }, evidence: { ...okEv('/x/e.md'), tier: '未知' }, tier: '待验证' },
+  ];
+  const [p] = buildPreview([{ project: '试', sources: [], items, conflicts: [], unknowns: [] }]).projects;
+  const by = k => p.problems.filter(x => x.at === `试｜${k}`).map(x => x.problem);
+  assert.equal(p.items.find(i => i.key === 'f.json#$.a[0]').sameAs, '飞书功能清单:t:模块:M1 学情分析', '模块对模块');
+  assert.deepEqual(by('f.json#$.a[0].feats[0]'), [], '按路径找到上级，「已确认」证据不要求清单带核实人');
+  assert.equal(p.items.find(i => i.key === 'f.json#$.a[0].feats[0]').resolved.requirement, '飞书功能清单:t:模块:M1 学情分析', '按路径找到上级 a[0]，它和飞书模块对上了，落到飞书那条');
+  assert.match(by('g.md#1').join(), /对上 2 条需求，不知道是哪条/);
+  assert.match(by('g.md#2').join(), /找不到对应的需求/);
+  assert.deepEqual(by('对账:M-01'), [], '指标和版本对得上，试建成功');
+  assert.match(by('对账:M-99').join(), /引用 metric「M-99」找不到/);
+  assert.match(by('对账:M-99').join(), /试入库失败：对账必须写指标/);
+  assert.match(by('d1').join(), /试入库失败：决策改「已决定」要同时写决定内容/);
+  assert.match(by('e1').join(), /没有这类事件：闲聊/);
+  assert.match(by('e2').join(), /条目档位「待验证」和证据档位「未知」不一致/);
+});
+
+test('NMP112-P2-04：同名对账只在同一层级里对；飞书同名有多条不自动选', () => {
+  const items = [
+    { key: '飞书功能清单:t:模块:M1 学情分析', object: 'requirement', values: { level: '模块', title: 'M1 学情分析' } },
+    { key: '飞书功能清单:t:r1', object: 'requirement', values: { level: '功能点', title: '复制' } },
+    { key: '飞书功能清单:t:r2', object: 'requirement', values: { level: '小需求', title: '复制' } },
+    { key: 'a', object: 'requirement', values: { level: '功能点', title: '学情分析' } },
+    { key: 'b', object: 'requirement', values: { level: '小需求', title: '复制' } },
+  ];
+  const { same, possible } = linkSameRequirements(items);
+  assert.deepEqual(same, []);
+  assert.equal(possible.find(x => x.key === 'b').why, '飞书里同名的有 2 条');
+  assert.equal(items.find(i => i.key === 'a').sameAs, undefined, '功能点不和模块自动对');
+});
+
+test('NMP112-P2-02：逐来源列原始读取条数、映射出的条目、冲突、未知；跨来源或没写来源的单列一行', () => {
+  const m = mapSidebar(raw());
+  const claude = { project: '企微侧边栏', sources: [{ name: '进度卡片（progress/2026-11-18.json）', path: 'progress/2026-11-18.json', version: '11-18', read: '完整', itemCount: 3 }],
+    items: [{ key: 'progress/2026-11-18.json#$.done[0]', object: 'event', values: { type: '回填', summary: 'x' }, evidence: okEv('/a/sidebar/progress/2026-11-18.json'), tier: '待验证' }],
+    conflicts: [{ about: '日期不一致', sides: [{ value: 'a', key: 'progress/2026-11-18.json#$.done[0]' }, { value: 'b', key: 'x' }] }], unknowns: [{ about: '项目成功标准', why: '来源缺失' }] };
+  const md = renderReport(buildPreview([{ ...claude, sources: [...m.sources, ...claude.sources], items: [...m.items, ...claude.items], conflicts: [...m.conflicts, ...claude.conflicts], unknowns: [...m.unknowns, ...claude.unknowns], questions: m.questions, valueMaps: m.valueMaps }]), { generatedAt: 'x' });
+  assert.match(md, /\| 来源 \| 读到的版本 \/ 截至 \| 读取 \| 原始读取 \| 映射出的条目（按对象） \| 冲突 \| 未知 \|/);
+  assert.match(md, /\| 飞书功能清单 \| 表版本 299 \| 完整 \| 4 \| 8：milestone 2、requirement 6 \| 0 \| 1 \|/);
+  assert.match(md, /\| 进度卡片（progress\/2026-11-18\.json） \| 11-18 \| 完整 \| 3 \| 1：event 1 \| 1 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 0 \| 1 \|/);
+  assert.match(md, /〔飞书推进计划〕/);
 });
