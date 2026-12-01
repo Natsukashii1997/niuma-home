@@ -12,7 +12,14 @@ export const assistantVersion = a => writeVersion(a && { name: a.name, instructi
 export const materialVersion = m => writeVersion(m && { month: m.month, line: m.line, name: m.name, type: m.type, skus: m.skus, note: m.note, images: m.images });
 export const withAssistantVersion = a => a && { ...a, writeVersion: assistantVersion(a) };
 export const withMaterialVersion = m => m && { ...m, writeVersion: materialVersion(m) };
-export const planVersion = (db, month, line) => writeVersion({ plan: getPlan(db, month, line) ?? null, rows: listPromos(db).filter(p => p.month === month && p.line === line) });
+export const planVersion = (db, month, line) => {
+  const plan = getPlan(db, month, line);
+  return writeVersion({
+    plan: plan ? { month: plan.month, line: plan.line, rawText: plan.rawText, rawHtml: plan.rawHtml, special: plan.special } : null,
+    rows: listPromos(db).filter(p => p.month === month && p.line === line)
+      .map(({ month: savedMonth, line: savedLine, sku, trial, price, newDeal, renewal, special }) => ({ month: savedMonth, line: savedLine, sku, trial, price, newDeal, renewal, special })),
+  });
+};
 export const legacyReceipt = (db, id) => getRecord(db, KIND, id);
 
 function identity(req, scope, payload) {

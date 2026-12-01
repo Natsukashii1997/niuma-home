@@ -76,9 +76,12 @@ test('同样内容重同步不改变语义指纹；预览后日期变动须重�
   const preview = svc.previewEdit('2026-11',{path:'summary.judgement',lines:['人工判断']});
   sync(timeline(events,'2026-10-22 11:00'));
   assert.equal(svc.get('2026-11').timelineEvidence.fingerprint,first);
+  db.prepare("UPDATE v3_snapshots SET updated_at='2026-10-22T04:01:00.000Z' WHERE kind='timeline'").run();
+  assert.equal(svc.get('2026-11').timelineEvidence.fingerprint,first,'只改快照更新时间不能改变内容指纹');
   confirm(preview);
   const stale = svc.previewGenerate({month:'2026-11'});
   sync(timeline([event('2026-11-19')],'2026-10-22 12:00'));
+  assert.notEqual(svc.get('2026-11').timelineEvidence.fingerprint,first,'事件内容变化必须改变内容指纹');
   assert.throws(()=>confirm(stale),e=>e.status===409 && /时间线依据/.test(e.message));
   assert.equal(getRecord(db,USER_STRATEGY_KIND,'2026-11').summary.judgement,'人工判断');
 });
