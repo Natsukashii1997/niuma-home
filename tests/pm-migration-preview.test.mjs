@@ -287,10 +287,94 @@ test('NMP112-P2-02（续）：同名文件按完整路径区分，分不出的�
   const items = [
     { key: 'class/summary.md#1', object: 'event', values: { type: '回填', summary: 'a' }, evidence: okEv('/root/class/summary.md'), tier: '待验证' },
     { key: 'other/summary.md#1', object: 'event', values: { type: '回填', summary: 'b' }, evidence: okEv('/root/other/summary.md'), tier: '待验证' },
+    { key: 'summary.md#2', object: 'event', values: { type: '回填', summary: 'c' }, evidence: okEv('summary.md'), tier: '待验证' },
   ];
   const conflicts = [{ source: '班主任访谈', about: '时间不一致', sides: [{ value: 'x', key: 'class/summary.md#1' }, { value: 'y', key: 'z' }] }];
   const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts, unknowns: [] }]), { generatedAt: 'x' });
   assert.match(md, /\| 销售总结 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
   assert.match(md, /\| 班主任总结 \| v \| 完整 \| — \| 1：event 1 \| 1 \| 0 \|/);
+  // 只写了文件名、两个来源都可能的，分不出；别的目录下的同名文件两个都不是（#115 NMP115-P2-01 起不再算「分不出」）
   assert.match(md, /\| （归属不明确） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
+});
+
+test('#114 NMP112-P2-07：两个来源同名时各出一行、按路径区分，不重复统计；路径要整段对上，不命中更长路径里的一截', () => {
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v', read: '完整' }, { name: '总结', path: 'class/summary.md', version: 'v', read: '完整' }];
+  const ev = (key, file) => ({ key, object: 'event', values: { type: '回填', summary: key }, evidence: okEv(file), tier: '待验证' });
+  const items = [ev('a#1', '/root/sales/summary.md'), ev('b#1', '/root/class/summary.md'), ev('b#2', '/root/class/summary.md'), ev('c#1', '/root/old-sales/summary.mdx')];
+  const conflicts = [{ source: '总结', about: '同名来源', sides: [{ value: 'x', key: 'class/summary.md#1' }, { value: 'y', key: 'z' }] }];
+  const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结（sales\/summary\.md） \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(md, /\| 总结（class\/summary\.md） \| v \| 完整 \| — \| 2：event 2 \| 1 \| 0 \|/, '重名的 source 当文字再比，按路径归到对的那行');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/, 'old-sales/summary.mdx 不算 sales/summary.md');
+  assert.equal((md.match(/^\| 总结/gm) || []).length, 2);
+  // 来源登记成目录（以 / 结尾，真实清单多是这样）：目录下的文件照常归它
+  const dirMd = renderReport(buildPreview([{ project: '试', sources: [{ name: '进度卡片', path: '/root/sidebar/progress/、/root/sidebar/drafts/', version: 'v', read: '完整' }, { name: '群导出', path: '/root/sidebar/progress-1127/', version: 'v', read: '完整' }],
+    items: [ev('p#1', '/root/sidebar/progress/2026-11-18.json'), ev('g#1', '/root/sidebar/progress-1127/group-sales.md')], conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(dirMd, /\| 进度卡片 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(dirMd, /\| 群导出 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+});
+
+test('#114 NMP112-P2-08：已定的规则不计入总表「要常浩定的规则」，详情照旧标「已定」', () => {
+  const sources = [{ name: '清单', path: 'a/list.md', version: 'v', read: '完整' }];
+  const q = (about, decided) => ({ about, affected: ['x'], options: ['甲', '乙'], recommendation: '甲', ...(decided && { decided }) });
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts: [], unknowns: [], questions: [q('父级自带状态', '常浩 2026-11-30 定'), q('还没定的')] }]), { generatedAt: 'x' });
+  assert.match(md, /^\| 试 \| 0 \| 0 \| 0 \| 0 \| 无 \| 0 \| 0 \| 1 \| 0 \|$/m);
+  assert.match(md, /\*\*已定\*\*：常浩 2026-11-30 定/);
+});
+
+test('#115 NMP115-P2-01：文件名、扩展名后缀、绝对路径起点都不能绕过完整路径的边界', () => {
+  const ev = (key, file) => ({ key, object: 'event', values: { type: '回填', summary: key }, evidence: okEv(file), tier: '待验证' });
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v', read: '完整' }, { name: '进度', path: '/root/sidebar/progress/', version: 'v', read: '完整' }];
+  const items = [ev('a#1', '/root/sales/summary.md'), ev('b#1', '/root/old-sales/summary.md'), ev('c#1', '/root/sales/summary.md.bak'),
+    ev('d#1', '/root/sidebar/progress/2026-11-18.json'), ev('e#1', '/archive/root/sidebar/progress/file.json'), ev('f#1', '/archive/progress/file.json')];
+  const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/, '只有 sales/summary.md 本身归它；old-sales/summary.md、summary.md.bak 不算');
+  assert.match(md, /\| 进度 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/, '只有 /root/sidebar/progress/ 下的文件归它；别的父目录下的同名目录不算');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 4：event 4 \| 0 \| 0 \|/);
+  // 清单里按文件名主干登记的（没有扩展名），后面照常可以跟扩展名
+  const stem = renderReport(buildPreview([{ project: '试', sources: [{ name: '卡片', path: 'progress/2026-11-18、2026-11-24', version: 'v', read: '完整' }],
+    items: [ev('g#1', '/root/progress/2026-11-18.json')], conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(stem, /\| 卡片 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+});
+
+test('#115 NMP115-P3-01、P3-02：同名同路径的来源各自显示自己的版本；重名来源没有路径证据时归「归属不明确」', () => {
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v1', read: '完整' }, { name: '总结', path: 'sales/summary.md', version: 'v2', read: '完整' }];
+  const conflicts = [{ source: '总结', about: '没有路径证据', sides: [{ value: 'x', key: 'k1' }, { value: 'y', key: 'k2' }] }];
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结（sales\/summary\.md）（第 1 个） \| v1 \|/);
+  assert.match(md, /\| 总结（sales\/summary\.md）（第 2 个） \| v2 \|/);
+  assert.match(md, /\| （归属不明确） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+  assert.doesNotMatch(md, /跨来源或没写来源/);
+});
+
+test('#115 NMP115-P2-01（第 2 轮）：中文描述紧贴路径前后也能认出来源；认出来以后按原规则比，不会因为没认出而整条算给同一条里的另一个来源', () => {
+  const sources = [{ name: '档案', path: '/Users/a/agumon/销售侧边栏-项目档案.md', version: 'v', read: '完整' }, { name: '群导出', path: '/root/progress-1127/group-ht.md', version: 'v', read: '完整' }];
+  const note = (about, key) => ({ about, sides: [{ value: '甲', key }, { value: '乙', key: '无' }] });
+  const conflicts = [note('前面紧贴', '来自agumon/销售侧边栏-项目档案.md'), note('前后都紧贴', '说明agumon/销售侧边栏-项目档案.md第26行'), note('仿冒前缀', 'old-agumon/销售侧边栏-项目档案.md'),
+    note('跨来源', '来自agumon/销售侧边栏-项目档案.md；group-ht.md 第 135 行')];
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  // 紧贴的两条和跨来源那条都认出是档案（跨来源那条按「对上的最长标记」：档案的文件名比 group-ht.md 长）；old-agumon 不算
+  assert.match(md, /\| 档案 \| v \| 完整 \| — \| 0 \| 3 \| 0 \|/);
+  assert.match(md, /\| 群导出 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+  // ASCII 文件名后面紧贴汉字也算边界
+  const ascii = renderReport(buildPreview([{ project: '试', sources: [{ name: '档案', path: '/Users/a/agumon/x.md', version: 'v', read: '完整' }],
+    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak'), note('新增描述词', '见agumon/x.md')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 2 \| 0 \|/, '「见」后紧贴路径也能识别来源');
+});
+
+const migrationReportWithConflict = (name, path, about) => renderReport(buildPreview([{ project: '试',
+  sources: [{ name, path, version: 'v', read: '完整' }], items: [], conflicts: [{ about, sides: [] }], unknowns: [] }]), { generatedAt: 'x' });
+
+test('#120：中文目录名紧接 ASCII 字母时，不从目录中间截断归属来源', () => {
+  const md = migrationReportWithConflict('企微目录', '/root/docs/x.md', '企微数字人docs/x.md');
+  assert.match(md, /\| 企微目录 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/, '真实目录名「企微数字人docs」不应匹配 docs/x.md');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+});
+
+test('#120：中文目录名紧接 ASCII 数字时，不从目录中间截断归属来源', () => {
+  const md = migrationReportWithConflict('版本目录', '/root/v2/档案.md', '资料v2/档案.md');
+  assert.match(md, /\| 版本目录 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/, '真实目录名「资料v2」不应匹配 v2/档案.md');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
 });

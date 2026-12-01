@@ -137,25 +137,68 @@ const fmtCounts = c => Object.entries(c).sort().map(([k, n]) => `${k} ${n}`).joi
 // 归属来源（NMP112-P2-02）：每条条目、冲突、未知恰好落进一个统计桶。飞书条目按自然键前缀；其余按对上的最长路径片段归，
 // 最长的并列归「归属不明确」，一个都对不上归「跨来源或没写来源」。冲突、未知写了 source 的，source 是登记过的来源名就用，
 // 不是就把它当文字再比一遍，不会因为名字对不上而从统计里消失。
+// 内部按来源序号归属、按唯一的显示名出行（#114，NMP112-P2-07）：两个来源同名时显示名后面附路径区分，不会出两行相同统计；
+// 标记要整段对上（边界规则见 hit），sales/summary.md 不会命中 old-sales/summary.md；同名又同路径的来源再附序号，显示名保证唯一（NMP115-P3-01）。
 const OTHER = '（跨来源或没写来源）', AMBIGUOUS = '（归属不明确）';
 function attribution(sources) {
   // 清单里来源的「路径」常是描述（「progress/2026-11-18、2026-11-24；drafts/…」），拆出里面的路径和文件名逐个比。
   const pieces = t => String(t ?? '').split(/[、；;，,\s（）()]+/).filter(x => /[/.]/.test(x) && x.length > 3);
   // 每个来源的标记：路径、拆出来的路径片段和文件名。条目文字里对上的标记取最长的那段比：最长的只属于一个来源才归它，
   // 并列最长的算「归属不明确」——这样完整路径自然优先于文件名，公共前缀（如 /Users/…/Application）也不会把所有来源都拉进来。
-  const marks = sources.map(s => ({ name: s.name, marks: [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean).flatMap(m => [m, path.basename(m)]).filter(m => m.length > 3))] }));
+  const count = countBy(sources, s => s.name);
+  const first = sources.map((s, i) => (count[s.name] > 1 ? `${s.name}（${s.path ?? `第 ${i + 1} 个`}）` : s.name)), seen = countBy(first, x => x);
+  const labels = first.map((label, i) => (seen[label] > 1 ? `${label}（第 ${i + 1} 个）` : label));
+  // 每个标记记着它出自哪段路径（base）：文件名、目录名这类短标记要靠它核对文本里那段路径是不是同一个文件（见 hit）。
+  const marks = sources.map((s, i) => ({ name: labels[i], marks: [...new Map([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean)
+    .flatMap(base => [[base, base], [path.basename(base), base]]).filter(([m]) => m.length > 3).map(([m, base]) => [`${m}\n${base}`, { m, base }])).values()] }));
   const find = raw => {
     const text = String(raw);
-    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => text.includes(x)).map(x => x.length)) })).filter(m => m.len > 0);
+    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => hit(text, x.m, x.base)).map(x => x.m.length)) })).filter(m => m.len > 0);
     if (!best.length) return OTHER;
     const top = Math.max(...best.map(m => m.len)), winners = [...new Set(best.filter(m => m.len === top).map(m => m.name))];
     return winners.length === 1 ? winners[0] : AMBIGUOUS;
   };
-  const names = new Set(sources.map(s => s.name));
+  // 只认唯一的来源名；重名的名字分不出是哪个，当文字再比；文字也分不出（没有路径证据）的归「归属不明确」，不算没写来源（NMP115-P3-02）。
+  const names = new Set(sources.filter(s => count[s.name] === 1).map(s => s.name));
+  const byText = (x, raw) => { const found = find(raw); return found === OTHER && count[x?.source] > 1 ? AMBIGUOUS : found; };
   return {
+    rows: labels, sourceOf: label => sources[labels.indexOf(label)],
     item: it => (it.key.startsWith('飞书') && names.has(it.key.split(':')[0]) ? it.key.split(':')[0] : find(`${it.evidence?.locator?.path ?? ''} ${it.key}`)),
-    note: x => (x.source && names.has(x.source) ? x.source : find(JSON.stringify(x))),
+    note: x => (x.source && names.has(x.source) ? x.source : byText(x, JSON.stringify(x))),
   };
+}
+// text 里有没有整段对上的 mark（NMP115-P2-01）。mark 是来源路径 base 本身或它的文件名 / 目录名。
+// 后边界：以 / 结尾的目录标记后面照常跟文件名；带扩展名的标记后面不能再接 .xxx（summary.md 不命中 summary.md.bak）；
+// 不带扩展名的（清单里 progress/2026-11-18 这种按文件名主干登记的）后面可以跟扩展名；标记以非汉字结尾时，后面紧贴汉字（x.md第26行）也算边界。
+// 前边界：取文本里以这次命中结尾的整段路径，它和 base 必须有一个是另一个按目录层级的尾段：
+// 文本只写了尾段（agumon/档案.md 对 /Users/…/agumon/档案.md）或只写文件名的算数；
+// old-sales/summary.md 对 sales/summary.md、/archive/progress/ 对 /root/sidebar/progress/、/archive/root/sidebar/progress/ 对 /root/sidebar/progress/ 都不算。
+// 中文描述可能紧贴在路径前面（来自agumon/x.md）：除了整段，只在「描述词 → ASCII 字母或数字」的交界处另试一次起点，截出的一段要带 /；
+// old-agumon/x.md 没有这种交界照样不算，企微数字人docs/x.md、资料v2/档案.md 前面不是描述词，也不从目录名中间截断（#120）。
+// 汉字文件名前紧贴汉字描述（来自档案.md）分不开，只能按整段比，这种写法认不出。
+const PATH_CHAR = /[\p{L}\p{N}_.-]/u, NAME_CHAR = /[\p{L}\p{N}_-]/u, HAN = /\p{Script=Han}/u;
+// 这里只把明确的描述词当作紧贴路径的提示；这是启发式，表外写法（如「参考agumon/x.md」）认不出，需要时往表里加词。
+const PATH_DESCRIPTION_WORDS = ['来自', '出自', '引自', '见', '参见', '详见', '据', '根据', '说明', '对照', '比对', '按', '在'];
+const ASCII_LETTER_OR_DIGIT = /^[A-Za-z0-9]$/;
+const trimSlash = x => x.replace(/\/+$/, '');
+// short 是不是 long 按目录层级的尾段；绝对路径（/ 开头）只能和自己相等。
+const tailOf = (long, short) => long === short || (!short.startsWith('/') && long.endsWith(short) && long[long.length - short.length - 1] === '/');
+function hit(text, mark, base) {
+  const dir = mark.endsWith('/'), ext = /\.[^/.]+$/.test(mark), whole = trimSlash(base), hanEnd = HAN.test(mark.at(-1));
+  const joins = c => NAME_CHAR.test(c) && (hanEnd || !HAN.test(c));
+  for (let i = text.indexOf(mark); i >= 0; i = text.indexOf(mark, i + 1)) {
+    const end = i + mark.length, after = text[end] ?? '', next = text[end + 1] ?? '';
+    if (!dir && (joins(after) || (after === '.' && ext && NAME_CHAR.test(next)))) continue;
+    let start = i;
+    while (start > 0 && (PATH_CHAR.test(text[start - 1]) || text[start - 1] === '/')) start--;
+    for (let k = start; k <= i; k++) {
+      if (k > start && !(HAN.test(text[k - 1]) && ASCII_LETTER_OR_DIGIT.test(text[k])
+        && PATH_DESCRIPTION_WORDS.some(word => text.slice(start, k).endsWith(word)))) continue;
+      const token = trimSlash(text.slice(k, end));
+      if (token && (k === start || token.includes('/')) && (tailOf(whole, token) || tailOf(token, whole))) return true;
+    }
+  }
+  return false;
 }
 
 export function renderReport(preview, { generatedAt }) {
@@ -164,16 +207,16 @@ export function renderReport(preview, { generatedAt }) {
   out.push('## 总数', '', '| 项目 | 条目 | 其中新增 | 和飞书对上的需求 | 可能是同一条 | 按对象（新增） | 冲突 | 未知 | 要常浩定的规则 | 格式与入库问题 |', '|---|---|---|---|---|---|---|---|---|---|');
   for (const p of preview.projects) {
     const fresh = p.items.filter(i => !i.sameAs);
-    out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
+    out.push(`| ${p.project} | ${p.items.length} | ${fresh.length} | ${p.matches.same.length} | ${p.matches.possible.length} | ${fmtCounts(countBy(fresh, i => i.object))} | ${p.conflicts.length} | ${p.unknowns.length} | ${p.questions.filter(q => !q.decided).length + (Object.keys(p.valueMaps).length ? 1 : 0) + (p.matches.possible.length ? 1 : 0)} | ${p.problems.length} |`);
   }
   out.push('', `合计 ${total} 条。牛马之家里两个项目还没有任何记录，没对上飞书的都算新增；对上的只作同一需求的补充证据。档位：${fmtCounts(countBy(preview.projects.flatMap(p => p.items), i => i.tier))}。`, '');
   for (const p of preview.projects) {
     const a = attribution(p.sources);
     out.push(`## ${p.project}`, '', '### 逐来源', '', '| 来源 | 读到的版本 / 截至 | 读取 | 原始读取 | 映射出的条目（按对象） | 冲突 | 未知 |', '|---|---|---|---|---|---|---|');
     const itemsBy = countBy(p.items, a.item), conflictsBy = countBy(p.conflicts, a.note), unknownsBy = countBy(p.unknowns, a.note);
-    const rows = [...p.sources.map(s => s.name), ...[AMBIGUOUS, OTHER].filter(b => itemsBy[b] || conflictsBy[b] || unknownsBy[b])];
+    const rows = [...a.rows, ...[AMBIGUOUS, OTHER].filter(b => itemsBy[b] || conflictsBy[b] || unknownsBy[b])];
     for (const name of rows) {
-      const s = p.sources.find(x => x.name === name) || {};
+      const s = a.sourceOf(name) || {};
       const mine = p.items.filter(i => a.item(i) === name);
       out.push(`| ${name} | ${s.version ?? '—'} | ${s.read ?? '—'} | ${s.rowCount ?? s.itemCount ?? '—'} | ${mine.length ? `${mine.length}：${fmtCounts(countBy(mine, i => i.object))}` : '0'} | ${conflictsBy[name] || 0} | ${unknownsBy[name] || 0} |`);
     }
