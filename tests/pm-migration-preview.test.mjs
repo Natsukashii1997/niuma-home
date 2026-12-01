@@ -354,6 +354,21 @@ test('#115 NMP115-P2-01（第 2 轮）：中文描述紧贴路径前后也能认
   assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
   // ASCII 文件名后面紧贴汉字也算边界
   const ascii = renderReport(buildPreview([{ project: '试', sources: [{ name: '档案', path: '/Users/a/agumon/x.md', version: 'v', read: '完整' }],
-    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak')], unknowns: [] }]), { generatedAt: 'x' });
-  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 1 \| 0 \|/);
+    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak'), note('新增描述词', '见agumon/x.md')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 2 \| 0 \|/, '「见」后紧贴路径也能识别来源');
+});
+
+const migrationReportWithConflict = (name, path, about) => renderReport(buildPreview([{ project: '试',
+  sources: [{ name, path, version: 'v', read: '完整' }], items: [], conflicts: [{ about, sides: [] }], unknowns: [] }]), { generatedAt: 'x' });
+
+test('#120：中文目录名紧接 ASCII 字母时，不从目录中间截断归属来源', () => {
+  const md = migrationReportWithConflict('企微目录', '/root/docs/x.md', '企微数字人docs/x.md');
+  assert.match(md, /\| 企微目录 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/, '真实目录名「企微数字人docs」不应匹配 docs/x.md');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+});
+
+test('#120：中文目录名紧接 ASCII 数字时，不从目录中间截断归属来源', () => {
+  const md = migrationReportWithConflict('版本目录', '/root/v2/档案.md', '资料v2/档案.md');
+  assert.match(md, /\| 版本目录 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/, '真实目录名「资料v2」不应匹配 v2/档案.md');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
 });
