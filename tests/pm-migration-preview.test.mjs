@@ -341,3 +341,19 @@ test('#115 NMP115-P3-01、P3-02：同名同路径的来源各自显示自己的�
   assert.match(md, /\| （归属不明确） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
   assert.doesNotMatch(md, /跨来源或没写来源/);
 });
+
+test('#115 NMP115-P2-01（第 2 轮）：中文描述紧贴路径前后也能认出来源；认出来以后按原规则比，不会因为没认出而整条算给同一条里的另一个来源', () => {
+  const sources = [{ name: '档案', path: '/Users/a/agumon/销售侧边栏-项目档案.md', version: 'v', read: '完整' }, { name: '群导出', path: '/root/progress-1127/group-ht.md', version: 'v', read: '完整' }];
+  const note = (about, key) => ({ about, sides: [{ value: '甲', key }, { value: '乙', key: '无' }] });
+  const conflicts = [note('前面紧贴', '来自agumon/销售侧边栏-项目档案.md'), note('前后都紧贴', '说明agumon/销售侧边栏-项目档案.md第26行'), note('仿冒前缀', 'old-agumon/销售侧边栏-项目档案.md'),
+    note('跨来源', '来自agumon/销售侧边栏-项目档案.md；group-ht.md 第 135 行')];
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  // 紧贴的两条和跨来源那条都认出是档案（跨来源那条按「对上的最长标记」：档案的文件名比 group-ht.md 长）；old-agumon 不算
+  assert.match(md, /\| 档案 \| v \| 完整 \| — \| 0 \| 3 \| 0 \|/);
+  assert.match(md, /\| 群导出 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+  // ASCII 文件名后面紧贴汉字也算边界
+  const ascii = renderReport(buildPreview([{ project: '试', sources: [{ name: '档案', path: '/Users/a/agumon/x.md', version: 'v', read: '完整' }],
+    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 1 \| 0 \|/);
+});

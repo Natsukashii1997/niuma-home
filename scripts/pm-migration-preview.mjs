@@ -230,23 +230,29 @@ function attribution(sources) {
 }
 // text 里有没有整段对上的 mark（NMP115-P2-01）。mark 是来源路径 base 本身或它的文件名 / 目录名。
 // 后边界：以 / 结尾的目录标记后面照常跟文件名；带扩展名的标记后面不能再接 .xxx（summary.md 不命中 summary.md.bak）；
-// 不带扩展名的（清单里 progress/2026-11-18 这种按文件名主干登记的）后面可以跟扩展名。
+// 不带扩展名的（清单里 progress/2026-11-18 这种按文件名主干登记的）后面可以跟扩展名；标记以非汉字结尾时，后面紧贴汉字（x.md第26行）也算边界。
 // 前边界：取文本里以这次命中结尾的整段路径，它和 base 必须有一个是另一个按目录层级的尾段：
 // 文本只写了尾段（agumon/档案.md 对 /Users/…/agumon/档案.md）或只写文件名的算数；
 // old-sales/summary.md 对 sales/summary.md、/archive/progress/ 对 /root/sidebar/progress/、/archive/root/sidebar/progress/ 对 /root/sidebar/progress/ 都不算。
-const PATH_CHAR = /[\p{L}\p{N}_.-]/u, NAME_CHAR = /[\p{L}\p{N}_-]/u;
+// 中文描述可能紧贴在路径前面（来自agumon/x.md）：除了整段，在「汉字 → 非汉字」的交界处也试一次起点；old-agumon/x.md 没有这种交界，照样不算。
+// 汉字文件名前紧贴汉字描述（来自档案.md）分不开，只能按整段比，这种写法认不出。
+const PATH_CHAR = /[\p{L}\p{N}_.-]/u, NAME_CHAR = /[\p{L}\p{N}_-]/u, HAN = /\p{Script=Han}/u;
 const trimSlash = x => x.replace(/\/+$/, '');
 // short 是不是 long 按目录层级的尾段；绝对路径（/ 开头）只能和自己相等。
 const tailOf = (long, short) => long === short || (!short.startsWith('/') && long.endsWith(short) && long[long.length - short.length - 1] === '/');
 function hit(text, mark, base) {
-  const dir = mark.endsWith('/'), ext = /\.[^/.]+$/.test(mark), whole = trimSlash(base);
+  const dir = mark.endsWith('/'), ext = /\.[^/.]+$/.test(mark), whole = trimSlash(base), hanEnd = HAN.test(mark.at(-1));
+  const joins = c => NAME_CHAR.test(c) && (hanEnd || !HAN.test(c));
   for (let i = text.indexOf(mark); i >= 0; i = text.indexOf(mark, i + 1)) {
     const end = i + mark.length, after = text[end] ?? '', next = text[end + 1] ?? '';
-    if (!dir && (NAME_CHAR.test(after) || (after === '.' && ext && NAME_CHAR.test(next)))) continue;
+    if (!dir && (joins(after) || (after === '.' && ext && NAME_CHAR.test(next)))) continue;
     let start = i;
     while (start > 0 && (PATH_CHAR.test(text[start - 1]) || text[start - 1] === '/')) start--;
-    const token = trimSlash(text.slice(start, end));
-    if (token && (tailOf(whole, token) || tailOf(token, whole))) return true;
+    for (let k = start; k <= i; k++) {
+      if (k > start && !(HAN.test(text[k - 1]) && !HAN.test(text[k]))) continue;
+      const token = trimSlash(text.slice(k, end));
+      if (token && (tailOf(whole, token) || tailOf(token, whole))) return true;
+    }
   }
   return false;
 }
