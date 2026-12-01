@@ -7,6 +7,7 @@ import path from 'node:path';
 import { openDb } from '../server/db.mjs';
 import { routes as assistantRoutes } from '../server/routes/assistants.mjs';
 import { routes as marketingRoutes } from '../server/routes/marketing.mjs';
+import { planVersion } from '../server/legacy-writes.mjs';
 import { match, json } from '../server/http.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=', 'base64');
@@ -34,6 +35,20 @@ async function setup(t) {
   };
   return { request, dir, get db() { return db; }, client, restart() { db.close(); db = openDb(dir); rebuild(); } };
 }
+
+test('方案内容版本忽略保存时间，但随方案或促销内容变化', async t => {
+  assert.ok(process.env.WORKDESK_DATA_DIR);
+  const dir = mkdtempSync(path.join(process.env.WORKDESK_DATA_DIR, 'plan-version-')), db = openDb(dir), month = '2026-11', line = '大学辅导';
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO plans(month,line,raw_text,raw_html,saved_at,special) VALUES(?,?,?,?,?,?)').run(month, line, '方案原文', '<p>方案原文</p>', '2026-11-01T00:00:00.000Z', '无');
+  db.prepare('INSERT INTO promos(month,line,sku,trial,price,new_deal,renewal,special,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(month, line, '灵活学Lite', '无', '120', '无', '无', '无', '2026-11-01T00:00:00.000Z');
+  const original = planVersion(db, month, line);
+  db.prepare('UPDATE plans SET saved_at=? WHERE month=? AND line=?').run('2030-01-01T00:00:00.000Z', month, line);
+  db.prepare('UPDATE promos SET updated_at=? WHERE month=? AND line=?').run('2030-01-01T00:00:00.000Z', month, line);
+  assert.equal(planVersion(db, month, line), original, '只改保存时间不能改变内容版本');
+  db.prepare('UPDATE promos SET price=? WHERE month=? AND line=? AND sku=?').run('121', month, line, '灵活学Lite');
+  assert.notEqual(planVersion(db, month, line), original, '促销内容变化必须改变内容版本');
+});
 
 test('助手创建并发和重启后重复只保留一份，异体同ID拒绝；回执可单独只读恢复', async t => {
   const h = await setup(t), operation = headers(), body = { name: '一次助手', instructions: '原始说明' };
