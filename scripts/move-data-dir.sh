@@ -55,7 +55,7 @@ if [ "${1:-}" != "--confirm" ]; then
 fi
 
 EVIDENCE="$BASE/evidence/数据目录迁移-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$EVIDENCE"
+mkdir -p -m 700 "$EVIDENCE"
 MOVED="$FROM.migrated-$(date +%Y%m%d)"
 [ ! -e "$MOVED" ] || fail "改名的目标已存在：$MOVED"
 
@@ -84,6 +84,7 @@ HOLDERS=$(lsof -t -- "$FROM"/*.db 2>/dev/null | sort -u | tr '\n' ' ' || true)
 
 echo "2/5 备份主库到 $EVIDENCE"
 sqlite3 "$FROM/work-desk.db" ".backup '$EVIDENCE/work-desk-before-move.db'" || abort "备份失败"
+chmod 600 "$EVIDENCE/work-desk-before-move.db" || abort "备份文件权限收紧失败"
 [ "$(sqlite3 -readonly "$EVIDENCE/work-desk-before-move.db" 'PRAGMA quick_check;' | head -1)" = "ok" ] || abort "备份文件 quick_check 不过"
 
 echo "3/5 复制到新位置"
