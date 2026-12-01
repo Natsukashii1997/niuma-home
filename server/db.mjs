@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { ASSISTANT_PRESETS } from "./assistant-presets.mjs";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 // 数据库与图片都放在数据目录下，上云时整体拷走即可。
@@ -14,6 +14,16 @@ export const REVISION_NO_DELETE_TRIGGER = "CREATE TRIGGER IF NOT EXISTS strategy
 // 这样主库的发布前备份、每日备份只有几 MB，不再反复复制会话原文（#82）。结构仍定义在本文件。
 export const VOICE_DB_FILE = "internal-voice.db";
 export const VOICE_TABLES = ["chat_conversations", "chat_messages", "chat_pull_runs"];
+function secureDbFiles(dir, names) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { chmodSync(dir, 0o700); } catch (error) { console.warn(`无法收紧数据目录权限：${dir}（${error.message}）`); }
+  for (const name of names) for (const suffix of ["", "-wal", "-shm"]) {
+    const file = path.join(dir, `${name}${suffix}`);
+    try { chmodSync(file, 0o600); } catch (error) {
+      if (error.code !== "ENOENT") console.warn(`无法收紧数据库文件权限：${file}（${error.message}）`);
+    }
+  }
+}
 export const VOICE_SCHEMA = `
   -- 内部原声（#49）：公司企微会话存档只读拉取，只存大学辅导、国际课程销售的客户单聊全部消息与群里客户本人的发言。
   -- 会话：单聊 id 是会话 id，群聊 id 是群 chat_id；群的员工字段是首次发现它的员工。
@@ -352,8 +362,9 @@ const SCHEMA = `
 `;
 
 export function openVoiceDb(dir = dataDir) {
-  mkdirSync(dir, { recursive: true });
+  secureDbFiles(dir, [VOICE_DB_FILE]);
   const db = new DatabaseSync(path.join(dir, VOICE_DB_FILE));
+  secureDbFiles(dir, [VOICE_DB_FILE]);
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(VOICE_SCHEMA);
   return db;
@@ -372,8 +383,10 @@ export function voiceDbFor(db) {
 }
 
 export function openDb(dir = dataDir) {
+  secureDbFiles(dir, ["work-desk.db", VOICE_DB_FILE]);
   mkdirSync(path.join(dir, "images"), { recursive: true });
   const db = new DatabaseSync(path.join(dir, "work-desk.db"));
+  secureDbFiles(dir, ["work-desk.db", VOICE_DB_FILE]);
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;"); // 备份或命令行同时读写时等锁 5 秒，不直接报 SQLITE_BUSY（#49 审查）
   db.exec(SCHEMA);

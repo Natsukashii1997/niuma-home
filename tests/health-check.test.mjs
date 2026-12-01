@@ -15,14 +15,14 @@ const monthLog = daysAgo => `${ymd(daysAgo).slice(0, 7)}.log`;
 
 // 在临时 HOME / base 里跑真实的 health-check.sh；只把外部边界换成桩：
 // verify-release.sh、sqlite3、df、osascript。不碰真实服务、数据库，也不弹通知。
-function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '' }) {
+function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '', voiceMonthly = '', voiceGaps = '0|', voiceStuck = '0', monthlyEligible = '0' }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdesk-health-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const put = (file, text, mode = 0o644) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text, { mode }); };
   put('repo/scripts/health-check.sh', fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url)));
   put('repo/scripts/verify-release.sh', `printf '%s\\n' "${verifyOut}"\nexit ${verifyExit}\n`);
   // .backup 真的落一个文件（或按需失败）；其余查询返回固定文本
-  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *chat_pull_runs*) printf '%s' "${voiceWeekly}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
+  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *HC_MONTHLY_ELIGIBLE*) printf '%s' "${monthlyEligible}";; *HC_MONTHLY*) printf '%s' "${voiceMonthly}";; *HC_GAP_COUNT*) printf '%s' "${voiceGaps.split('|')[0]}";; *HC_GAPS*) printf '%s' "${voiceGaps.split('|').slice(1).join('|')}";; *HC_STUCK*) printf '%s' "${voiceStuck}";; *chat_pull_runs*) printf '%s' "${voiceWeekly}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
   put('bin/df', `#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x 1 1 ${freeKb} 1%% /\\n'\n`, 0o755);
   put('bin/osascript', `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' "$@" >> "${path.join(root, 'notify.txt')}"\n`, 0o755);
   put('data/work-desk.db', 'db');
@@ -37,13 +37,16 @@ function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false
   });
   const read = file => fs.existsSync(path.join(root, file)) ? fs.readFileSync(path.join(root, file), 'utf8') : '';
   const backups = fs.readdirSync(path.join(root, 'base/backups')).sort();
-  return { ...result, root, backups, log: read(`base/evidence/health/${monthLog(0)}`), launchd: read('base/evidence/health/launchd.log'), notify: read('notify.txt') };
+  const dailyFile = fs.readdirSync(path.join(root, 'base/backups')).find(f => f === `work-desk-${ymd(0, '')}-daily.db`);
+  return { ...result, root, backups, backupDirMode: fs.statSync(path.join(root, 'base/backups')).mode & 0o777, dailyMode: dailyFile ? fs.statSync(path.join(root, 'base/backups', dailyFile)).mode & 0o777 : null, log: read(`base/evidence/health/${monthLog(0)}`), launchd: read('base/evidence/health/launchd.log'), notify: read('notify.txt') };
 }
 
 test('巡检全部通过：做今日备份并只留 7 份、裁剪 launchd.log，退出码 0，日志记「通过」，不弹通知', macOnly, t => {
   const r = scenario(t, { verifyExit: 0, verifyOut: '✓ launchd 指向 nm-x', sqlite: 'ok', freeKb: 10 * 1024 * 1024, logLines: [[1, '通过']], dailyBackups: 9, launchdLines: 600 });
   t.diagnostic(r.stdout + r.stderr);
   assert.equal(r.status, 0);
+  assert.equal(r.backupDirMode, 0o700);
+  assert.equal(r.dailyMode, 0o600);
   assert.match(r.stdout, /✓ 每日备份 work-desk-\d{8}-daily\.db 回读 ok/);
   assert.match(r.stdout, /✓ 昨天（\d{4}-\d{2}-\d{2}）有巡检记录/);
   const daily = r.backups.filter(f => f.endsWith('-daily.db'));
@@ -52,6 +55,18 @@ test('巡检全部通过：做今日备份并只留 7 份、裁剪 launchd.log�
   assert.equal(r.launchd.split('\n').filter(Boolean).length, 300);
   assert.match(r.log, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} {2}通过\n$/m);
   assert.equal(r.notify, '');
+});
+
+test('内部原声巡检补查月度拉取、历史缺口和卡住运行：各项分别报告', macOnly, t => {
+  const base = { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024, voiceAuto: '1', voiceWeekly: '有', monthlyEligible: '1' };
+  const good = scenario(t, { ...base, voiceMonthly: '2026-11-01 至 2026-11-30' });
+  assert.match(good.stdout, /上个月月度拉取完整/);
+  assert.match(good.stdout, /没有历史拉取缺口/);
+  assert.match(good.stdout, /没有卡住的运行/);
+  const bad = scenario(t, { ...base, voiceMonthly: '', voiceGaps: '4|2026-10-01 至 2026-10-07（weekly）\n2026-09-01 至 2026-09-30（monthly）', voiceStuck: '2' });
+  assert.match(bad.log, /上个月月度拉取还没完整成功/);
+  assert.match(bad.log, /有 4 个历史窗口没有完整成功/);
+  assert.match(bad.log, /超过 6 小时仍未结束/);
 });
 
 test('首次运行没有任何记录：不查昨天，照常通过', macOnly, t => {

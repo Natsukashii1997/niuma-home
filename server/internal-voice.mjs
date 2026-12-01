@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { getSettings, voiceDbFor } from './db.mjs';
 import { failure } from './v3-common.mjs';
 
+export const pullExitCode = state => state === 'done' ? 0 : state === 'partial' ? 2 : 1;
+
 export const LUMIST_BASE = 'https://x.lumiclass.com';
 export const AUTO_KEY = 'internal_voice_auto';
 // 大学辅导 = 大学销售企微-*，国际课程 = 国课销售企微-*；销售企微申诉部不拉（常浩 2026-11-10）。
@@ -158,7 +160,7 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
   async function execute(runId, from, to, auth) {
     const start = `${from} 00:00:00`, end = `${to} 23:59:59`;
     const range = `msg_start_time=${encodeURIComponent(start)}&msg_end_time=${encodeURIComponent(end)}`;
-    const stats = { staff: 0, singles: 0, groups: 0, conversationsDone: 0, conversationsFailed: 0, messages: 0, customerMessages: 0, voice: 0 };
+    const stats = { staff: 0, singles: 0, groups: 0, conversationsDone: 0, conversationsFailed: 0, listsUnstable: 0, messages: 0, customerMessages: 0, voice: 0 };
     let aborted = null; // 第一个让整次失败的错误；记下后各路不再取新任务
     // 只改还在 running 的记录：结束状态只写一次，中途的进度不会把它改回 running
     const save = (state, error) => {
@@ -188,8 +190,7 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
         }
       });
       stats.staff = staff.length;
-      // 2. 每人在范围内有消息的会话。列表按最近消息倒序：早于开始日期就停；
-      //    翻页期间有会话来了新消息会跳回第 1 页，所以翻完再看第 1 页，直到没有没见过的会话（最多 5 次）。
+      // 2. 每人在范围内有消息的会话。列表按最近消息倒序：早于开始日期就停；补扫完整翻页才能覆盖新插入的前页会话。
       const singles = new Map(), groups = new Map();
       await pool(staff, concurrency, guard(async s => {
         for (const kind of ['customer', 'room']) {
@@ -208,11 +209,13 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
             return !older;
           };
           await pages(path, 'size=100', auth, take);
+          let stable = false;
           for (let round = 0; round < 5; round++) {
             fresh = 0;
-            take((await readPage(path, 'size=100', auth, 1)).items);
-            if (!fresh) break;
+            await pages(path, 'size=100', auth, take);
+            if (!fresh) { stable = true; break; }
           }
+          if (!stable) stats.listsUnstable++;
         }
       }), () => aborted);
       if (aborted) throw aborted;
@@ -246,22 +249,27 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
           try {
             upsert.run(id, kind, s.userid, s.name, s.department_name, kind === 'single' ? it.external_userid ?? null : null, kind === 'single' ? it.external_name ?? null : null,
               kind === 'single' ? it.staff_remark ?? null : null, kind === 'group' ? it.name ?? null : null, it.last_msg_time ?? null, at);
+            let messages = 0, customerMessages = 0, voice = 0;
             for (const m of rows) {
               const added = insert.run(m.msg_id, id, kind, m.msg_time, m.msg_type, m.from ?? null, roleOf(m), nameOf(m),
                 contentOf(m), m.file_name ?? null, m.file_url ?? null, runId, at).changes;
               if (!added) continue;
-              stats.messages++;
-              if (roleOf(m) === CUSTOMER) stats.customerMessages++;
-              if (m.msg_type === 'voice') stats.voice++;
+              messages++;
+              if (roleOf(m) === CUSTOMER) customerMessages++;
+              if (m.msg_type === 'voice') voice++;
             }
             store.exec('COMMIT');
+            stats.messages += messages; stats.customerMessages += customerMessages; stats.voice += voice;
           } catch (error) { store.exec('ROLLBACK'); throw error; }
         }
         stats.conversationsDone++;
         if (stats.conversationsDone % 50 === 0) save('running');
       }), () => aborted);
       if (aborted) throw aborted;
-      save(stats.conversationsFailed ? 'partial' : 'done', stats.conversationsFailed ? `${stats.conversationsFailed} 个会话未完整读取，再拉一次可补齐` : null);
+      const errors = [];
+      if (stats.conversationsFailed) errors.push(`${stats.conversationsFailed} 个会话未完整读取`);
+      if (stats.listsUnstable) errors.push(`${stats.listsUnstable} 个会话列表（按销售 × 单聊 / 群聊计）在拉取期间一直变化，未能确认完整`);
+      save(errors.length ? 'partial' : 'done', errors.length ? `${errors.join('；')}，再拉一次可补齐` : null);
     } catch (error) {
       if (!error.status) console.error('内部原声拉取失败', error);
       save('failed', error.status ? error.message : '拉取失败，详情见服务日志');

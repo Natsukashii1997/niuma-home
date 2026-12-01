@@ -8,7 +8,7 @@
 // 删表和 VACUUM 不可逆，回退只能靠那份备份：停服务，把备份放回 work-desk.db，删掉 internal-voice.db。
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VOICE_DB_FILE, VOICE_TABLES, openVoiceDb } from '../server/db.mjs';
@@ -50,6 +50,7 @@ export function migrateVoiceDb({ dataDir, backup, confirm = false, openHolders =
 
     // 1. 整库备份并核对
     main.prepare('VACUUM INTO ?').run(backup);
+    chmodSync(backup, 0o600);
     const copy = new DatabaseSync(backup, { readOnly: true });
     try {
       if (check(copy) !== 'ok') throw stop('备份文件 quick_check 不过，已中止，主库未改动');
