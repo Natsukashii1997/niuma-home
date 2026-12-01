@@ -3,32 +3,46 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { openDb } from '../server/db.mjs';
-import { match, unmatched } from '../server/http.mjs';
+import { match, pending, route, unmatched } from '../server/http.mjs';
 import { appRoutes } from '../server/app-routes.mjs';
 
-const API_METHOD_PATH = /\b(GET|POST|PUT|PATCH|DELETE)\s+`?(\/api\/[^\s`|]*)/g;
+const API_METHOD_PATH = /\b(GET|POST|PUT|PATCH|DELETE)(?:\s+|`)(`?)([/.][^\s`]+)/g;
 const PARAMETER_EXAMPLES = { month: '2026-11', line: '大学辅导', id: 'x1', tool: 'tool', key: 'key', file: 'file.png', imageId: 'img1', requestId: 'request1', kind: 'kind', operationId: 'op1' };
 
-// 读取接口文档中的方法与路径；查询串、可选查询片段不参与路由匹配。
-function documentedApiRoutes(source) {
+// 读取接口文档中的方法与路径，展开路径段中的多选写法；查询串不参与路由匹配。
+function documentedRoutes(source) {
   const found = new Map();
   API_METHOD_PATH.lastIndex = 0;
   let item;
   while ((item = API_METHOD_PATH.exec(source))) {
-    let path = item[2].replace(/\[[^\]]*\].*$/, '').replace(/[),.;]+$/, '').split('?')[0];
-    path = path.replace(/:([A-Za-z_]\w*)/g, (_, key) => PARAMETER_EXAMPLES[key] || 'x1');
-    found.set(`${item[1]} ${path}`, { method: item[1], path });
-    const alternative = source.slice(API_METHOD_PATH.lastIndex).match(/^\|([A-Za-z0-9_-]+)/);
-    if (alternative) {
-      const altPath = `${path.slice(0, path.lastIndexOf('/') + 1)}${alternative[1]}`;
-      found.set(`${item[1]} ${altPath}`, { method: item[1], path: altPath });
+    const rawPath = item[3].replace(/\[[^\]]*\].*$/, '').replace(/[),.;]+$/, '').replace(/\|$/, '').split('?')[0];
+    const paths = rawPath.split('/').reduce((expanded, segment) =>
+      expanded.flatMap(prefix => segment.split('|').map(choice => [...prefix, choice])), [[]]);
+    for (const parts of paths) {
+      const template = parts.join('/');
+      const path = template.replace(/:([A-Za-z_]\w*)/g, (_, key) => PARAMETER_EXAMPLES[key] || 'x1');
+      found.set(`${item[1]} ${path}`, { method: item[1], path, template });
     }
   }
   return [...found.values()];
 }
 
+function documentedApiRoutes(source) {
+  return documentedRoutes(source).filter(({ path }) => path.startsWith('/api/'));
+}
+
+function unrecognizedDocumentedRoutes(source) {
+  return documentedRoutes(source).filter(({ path }) => !path.startsWith('/api/'));
+}
+
 function unmatchedDocumentedRoutes(source, routes) {
   return documentedApiRoutes(source).filter(({ method, path }) => !match(routes, method, path));
+}
+
+function undocumentedAppRoutes(source, routes) {
+  const documented = documentedApiRoutes(source);
+  return routes.filter(route => route.pattern.startsWith('/api/') && !documented.some(({ method, path }) =>
+    method === route.method && route.re.test(path)));
 }
 
 // 文档保留的历史接口：下线原因与文档章节同步，不能用宽泛规则排除。
@@ -72,15 +86,63 @@ test('API 文档中的在用接口都已接入完整路由表', t => {
     assert.equal(match(routes, excluded.method, excluded.path), null, `排除项仍命中 appRoutes：${key}（${excluded.reason}）`);
   }
   const excludedKeys = new Set(excludedDocumentedRoutes.map(({ method, path }) => `${method} ${path}`));
-  const missing = unmatchedDocumentedRoutes(source, routes).filter(({ method, path }) => !excludedKeys.has(`${method} ${path}`));
+  const missing = documented.filter(({ method, path }) => {
+    const matched = match(routes, method, path);
+    return (!matched || matched.handler.pending) && !excludedKeys.has(`${method} ${path}`);
+  });
   assert.deepEqual(missing, [], `文档接口没有接入 appRoutes：${missing.map(({ method, path }) => `${method} ${path}`).join('、')}`);
+});
+
+test('API 文档接口路径完整且可识别', () => {
+  const source = readFileSync(new URL('../docs/API.md', import.meta.url), 'utf8');
+  assert.deepEqual(unrecognizedDocumentedRoutes(source), [], '接口路径必须从 /api/ 开始并写完整');
+});
+
+test('API 登记册覆盖所有已注册接口', t => {
+  assert.ok(process.env.WORKDESK_DATA_DIR, '必须使用隔离数据');
+  const dir = mkdtempSync(path.join(process.env.WORKDESK_DATA_DIR, 'registered-api-routes-')), db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const routes = appRoutes(db), source = readFileSync(new URL('../docs/API.md', import.meta.url), 'utf8');
+  const missing = undocumentedAppRoutes(source, routes);
+  assert.deepEqual(missing, [], `路由未登记到 API.md：${missing.map(({ method, pattern }) => `${method} ${pattern}`).join('、')}`);
 });
 
 test('API 文档路由检查能报出未注册的新接口', () => {
   const synthetic = '新增接口：`GET /api/v3/__not_registered__`';
   assert.deepEqual(unmatchedDocumentedRoutes(synthetic, []), [
-    { method: 'GET', path: '/api/v3/__not_registered__' },
+    { method: 'GET', path: '/api/v3/__not_registered__', template: '/api/v3/__not_registered__' },
   ]);
+});
+
+test('API 文档路由检查将未注册与占位接口视为未实现', () => {
+  const synthetic = '未注册：`GET /api/v3/missing`；占位：`POST /api/v3/pending`';
+  const handler = pending('T01');
+  assert.equal(handler.pending, 'T01');
+  let status, body;
+  handler({}, { writeHead: code => { status = code; }, end: value => { body = JSON.parse(value); } });
+  assert.equal(status, 501);
+  assert.deepEqual(body, { error: '未实现，见 docs/tasks/T01.md', task: 'T01' });
+  const routes = [route('POST', '/api/v3/pending', handler)];
+  const missing = documentedApiRoutes(synthetic).filter(({ method, path }) => {
+    const matched = match(routes, method, path);
+    return !matched || matched.handler.pending;
+  });
+  assert.deepEqual(missing.map(({ method, path }) => `${method} ${path}`), [
+    'GET /api/v3/missing', 'POST /api/v3/pending',
+  ]);
+  const implemented = [route('GET', '/api/v3/ready', () => {})];
+  assert.deepEqual(documentedApiRoutes('`GET /api/v3/ready`').filter(({ method, path }) => {
+    const matched = match(implemented, method, path);
+    return !matched || matched.handler.pending;
+  }), []);
+});
+
+test('接口路径抽取支持多选段并报告省略前缀写法', () => {
+  const synthetic = '`GET /api/v3/a|b|c` 与 `GET .../x`';
+  assert.deepEqual(documentedApiRoutes(synthetic).map(({ path }) => path), [
+    '/api/v3/a', '/api/v3/b', '/api/v3/c',
+  ]);
+  assert.deepEqual(unrecognizedDocumentedRoutes(synthetic).map(({ method, path }) => `${method} ${path}`), ['GET .../x']);
 });
 
 // #84（2026-11-20）需求推导与手写草稿两组接口下线；#88（2026-11-21）策略导出那组也下线。

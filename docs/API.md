@@ -48,7 +48,7 @@ skill 经 `strategy_submit` 提交，常浩在页面预览、确认后生成不�
 - `POST /api/v3/strategy-v2/submissions/:id/confirm` 请求 `{ confirm: true, acceptManual?: [claimId], keepStale?: [claimId] }` → `{ revision: { id, createdAt }, keptManual }`。基础版本、输入指纹或 schema 不一致：转 stale，`409 SUBMISSION_STALE`。常浩手写（`origin=manual`）的 Claim 只有列进 `acceptManual` 的才被替换（提交删掉的手写内容也会恢复）；手写内容依据已变化时须列进 `keepStale` 明确保留，否则 `422`（I-06）。skill 不能新建 `origin=manual` 的内容（提交时 `422`）。确认后同月其余待确认提交转 stale。
 - `POST /api/v3/strategy-v2/submissions/:id/reject` 请求 `{ confirm: true, reason? }` → submission 摘要（`state: "rejected"`）；`reason` 是常浩写的一句原因，可空，不超过 200 字，存在 `reject_reason` 列（#30）
 - `POST /api/v3/strategy-v2/:month/rollback` 请求 `{ confirm: true, revisionId }` → `{ revision: { id, createdAt } }`：把旧版本内容写成新的 revision（`confirmed_from: "rollback:<旧版本>"`），历史不改写，同月待确认提交转 stale
-- `POST /api/v3/strategy-v2/:month/bizcard/preview` 请求背景卡 `{ 字段: [{ text, type, basis, countries?, relation? }] }` → `{ previewId, expiresAt, before, value }`；`POST …/bizcard/confirm` 请求 `{ confirm: true, previewId }`。字段只允许五个；类型为 事实记录 / 业务观察 / 管理判断，事实记录须写出处；新条目在预览时分配 `id`（`B-` + 8 位），Evidence 身份按条目 id，删改别的条目不影响。`countries`（适用国家，时间线认识的国家代码数组，英国写 `uk`；服务端转小写、去重、排序）、`relation`（适用人群 新签 / 续费 / 通用）可选，填了才存、才进 Evidence 和 Evidence 版本；没填或和 Claim 的情境对不上时，这条证据撑不起 `inferred + weak` 以上的障碍和购买准备度（07 第 2 节）。
+- `POST /api/v3/strategy-v2/:month/bizcard/preview` 请求背景卡 `{ 字段: [{ text, type, basis, countries?, relation? }] }` → `{ previewId, expiresAt, before, value }`；`POST /api/v3/strategy-v2/:month/bizcard/confirm` 请求 `{ confirm: true, previewId }`。字段只允许五个；类型为 事实记录 / 业务观察 / 管理判断，事实记录须写出处；新条目在预览时分配 `id`（`B-` + 8 位），Evidence 身份按条目 id，删改别的条目不影响。`countries`（适用国家，时间线认识的国家代码数组，英国写 `uk`；服务端转小写、去重、排序）、`relation`（适用人群 新签 / 续费 / 通用）可选，填了才存、才进 Evidence 和 Evidence 版本；没填或和 Claim 的情境对不上时，这条证据撑不起 `inferred + weak` 以上的障碍和购买准备度（07 第 2 节）。
 
 ## 旧写入口保存保护（2026-10-22）
 
@@ -118,6 +118,11 @@ type Material = { id: number; month: string; line: string; name: string; type: s
 
 ## 助手（T04）
 
+- `GET /api/v3/assistants/:id/knowledge` → 读取该助手已保存的知识。
+- `POST /api/v3/assistants/:id/knowledge/preview` → 预览添加或删除知识的变化。
+- `POST /api/v3/assistants/:id/knowledge` → 确认添加知识。
+- `DELETE /api/v3/assistants/:id/knowledge` → 确认删除知识。
+
 ```ts
 type Assistant = { id: number; name: string; kind: "copywriter" | "imported" | "custom"; instructions: string; codexThreadId: string | null; createdAt: string; writeVersion: string;
   model: string | null; effort: string | null;   // T08 新增；null = 跟随 Codex 默认配置（不把解析出的默认值写进数据库）
@@ -135,7 +140,7 @@ type Message = { role: "user" | "assistant"; text: string; at?: string };
   - T08：`model` / `effort` 可传 `null` 恢复默认；`model` 须在模型列表中，`effort` 须为该模型支持的强度；`model` 为 `null` 时 `effort` 也须为 `null`；助手回复中返回 409。
 - `GET /api/assistants/:id/messages[?threadId=历史ID]` → `Message[]`（从 Codex 会话读取历史；历史 ID 必须属于本助手）
 - `GET /api/assistants/:id/conversations` → `{ currentThreadId, items:[{threadId,name,savedAt,current}] }`。当前会话与本地保留的历史会话。
-- `POST /api/assistants/:id/conversations/new` 请求 `{expectedThreadId}`；`POST .../conversations/select` 请求 `{expectedThreadId,threadId}`。返回同上形状；仅切换本地关联，不删除旧会话、不调用模型。新会话首条消息才采用最新已保存知识。回复中或当前关联已变化返回409；跨助手历史ID拒绝。
+- `POST /api/assistants/:id/conversations/new` 请求 `{expectedThreadId}`；`POST /api/assistants/:id/conversations/select` 请求 `{expectedThreadId,threadId}`。返回同上形状；仅切换本地关联，不删除旧会话、不调用模型。新会话首条消息才采用最新已保存知识。回复中或当前关联已变化返回409；跨助手历史ID拒绝。
 - `POST /api/assistants/:id/messages` 请求 `{ text, expectedThreadId? }` → 流式返回（`text/event-stream`，事件 `delta` / `done` / `error`）
 - `GET /api/codex/sessions` → `{ threadId, name, updatedAt, cwd }[]`（本机 Codex 会话，已导入的标 `imported: true`）
 - `POST /api/assistants/import` 请求 `{ threadIds: string[] }` → `Assistant[]`
@@ -199,6 +204,8 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 |---|---|---|
 | 本地项目 | `GET /api/v3/local-projects` | `{ items }`，只列未删除本地项目 |
 | 本地项目 | `GET /api/v3/local-projects?deleted=true` | `{ items }`，已删除对象，每项带 `deletion` |
+| 本地项目 | `POST /api/v3/local-projects/preview` | 预览新建本地项目 |
+| 本地项目 | `POST /api/v3/local-projects/confirm` | 确认新建本地项目 |
 | 本地项目 | `POST /api/v3/local-projects/:id/remove-preview` | 请求 `{}`，返回删除预览 |
 | 本地项目 | `DELETE /api/v3/local-projects/:id` | 请求 `{ previewId, confirm: true }` |
 | 本地项目 | `POST /api/v3/local-projects/:id/restore-preview` | 请求 `{}`，返回恢复预览 |
@@ -428,8 +435,8 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 - 双向同步：云端全文核对通过后，标准七节的文字/表格内容回填原 Brief，回填与绑定/收据同事务提交。`feishuSupplement` 按章节保留表外段落、未知行及图片/链接等复杂内容的只读摘要，完整 XML 留在同步快照；不将资源或未知结构强行压成可编辑字段。正文缩进与空行在语义未变时保持原值。每次导入前在 `brief-sync-backup` 保存原本地稿，并使旧 `lastSave` 回执失效；自动保存丢包恢复必须同时匹配 requestId 和 baseVersion+1，不能将云端回填的新版本误认成旧保存成功。
 - 收据与 GET 的 `feishuDocument.localSync` 返回 `status:applied|unchanged|pending`、版本及说明。回填发现另一页面保存了新版时不覆盖新稿，返回 pending 并保留下一次合并所需基线；前端 `acceptSync()` 只在无未保存输入且读取期间无新输入时接纳服务端版本。重复确认按导入后指纹核验，旧确认不能覆盖后来草稿。逐格冲突键含行列号，选择采用飞书只影响该冲突格。
 - 每步预演、紧邻写前重读、先落发送记录、单次写入、全文回读。收据持久化`steps/completed/checkpoint/attempt`，HTTP不返回XML快照。块操作从下往上执行，标题走drive改名。revision_id不是原子CAS，同步期间须暂缓编辑飞书；需求策略仍new-only。
-- `GET .../exports/pending`找回本月未完成操作；GET/reconcile也可用previewId查找。`POST .../exports/:id/reconcile`只读：全量匹配则success；已发送步骤明确匹配写后状态且剩余从未发送则resumable；回读仍像写前不证明未执行，保持unknown。旧收据无逐步证据只做全文核对。
-- `POST .../exports/:id/resume`仅接受resumable且无未决attempt，继续原冻结快照，当前新草稿保留待下次同步；身份、配置和绑定须一致。核对与继续互斥，防旧状态覆盖新的发送标记。首次发送前失败记aborted，可重新预检；不会因失败另建文档。
+- `GET /api/v3/briefs/:month/exports/:operationId` 中 `operationId=pending` 找回本月未完成操作；也可用实际 `operationId` 查找。`POST /api/v3/briefs/:month/exports/:operationId/reconcile` 只读：全量匹配则 success；已发送步骤明确匹配写后状态且剩余从未发送则 resumable；回读仍像写前不证明未执行，保持 unknown。旧收据无逐步证据只做全文核对。
+- `POST /api/v3/briefs/:month/exports/:operationId/resume` 仅接受 resumable 且无未决 attempt，继续原冻结快照，当前新草稿保留待下次同步；身份、配置和绑定须一致。核对与继续互斥，防旧状态覆盖新的发送标记。首次发送前失败记 aborted，可重新预检；不会因失败另建文档。
 
 ### 用户时间线完整读取（2026-10-21）
 
@@ -559,3 +566,97 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 - `POST /api/v3/needs/:id/strategy/export-preview`、`POST /api/v3/needs/:id/strategy/export`、`GET /api/v3/needs/:id/strategy/exports/:operationId`、`POST /api/v3/needs/:id/strategy/exports/:operationId/reconcile`。
 - `server/needs.mjs` 一并删除；写飞书的通用能力（`feishu-export.mjs` 的 `createFeishuExporter`、`createFeishuClient`）Brief 同步仍在用，不受影响。
 - 数据不动：`v3_needs` 表和已有记录、`v3_documents` 里的 `manual-need`、`selftalk-need`、`feishu-export` 旧记录都保留，没有代码再读写需求。
+
+## 其他已注册接口
+
+以下接口按对应路由模块补登记；说明只概括处理函数当前行为。
+
+### NAS 物料
+
+- `GET /api/v3/nas/thumb/:id` → 读取指定 NAS 物料的缩略图。
+- `GET /api/v3/nas/original/:id` → 读取指定 NAS 物料的原图。
+
+### 本地助手
+
+- `GET /api/v3/local-assistants` → 列出本地助手，可用 `?deleted=true` 查看已删除项。
+- `POST /api/v3/local-assistants/:id/remove-preview` → 预览删除本地助手。
+- `DELETE /api/v3/local-assistants/:id` → 确认删除本地助手。
+- `POST /api/v3/local-assistants/:id/restore-preview` → 预览恢复本地助手。
+- `POST /api/v3/local-assistants/:id/restore` → 确认恢复本地助手。
+
+### 工作台状态与配置
+
+- `GET /api/v3/status` → 读取各数据源状态。
+- `GET /api/v3/settings` → 读取设置页中的 AI 接入状态与配置。
+- `GET /api/v3/codex-reset` → 读取 Codex 重置信息。
+
+### 策略背景卡
+
+- `POST /api/v3/strategy-v2/:month/bizcard/confirm` → 确认保存指定月份的背景卡。
+
+### 时间线异常裁定
+
+- `POST /api/v3/timeline/anomalies/:key/preview` → 预览指定时间线异常的裁定。
+- `POST /api/v3/timeline/anomalies/confirm` → 确认保存时间线异常裁定。
+
+### 飞书项目推进
+
+- `POST /api/v3/projects/sync` → 强制重新读取飞书项目列表。
+- `POST /api/v3/projects/:id/preview` → 预览更新指定飞书项目。
+- `PATCH /api/v3/projects/:id` → 确认更新指定飞书项目。
+- `PATCH /api/v3/projects` → 按请求体中的 `id` 确认更新项目。
+
+### 带教记录与草稿
+
+- `POST /api/v3/mentor/:name/records/preview` → 预览保存指定人员的带教记录。
+- `POST /api/v3/mentor/:name/records` → 确认保存指定人员的带教记录。
+- `POST /api/v3/mentor/:name/draft/preview` → 预览保存指定人员的带教草稿。
+- `POST /api/v3/mentor/:name/draft` → 确认保存指定人员的带教草稿。
+
+### 知识库整理
+
+- `POST /api/v3/kb/preview` → 预览知识库目录操作。
+- `POST /api/v3/kb/confirm` → 确认执行知识库目录操作。
+
+### 当前营销战役
+
+- `GET /api/v3/campaigns/current` → 读取当前营销战役。
+- `POST /api/v3/campaigns/current/preview` → 预览修改当前营销战役。
+- `PATCH /api/v3/campaigns/current` → 确认修改当前营销战役。
+- `POST /api/v3/campaigns/current/archive-preview` → 预览归档当前营销战役。
+- `POST /api/v3/campaigns/current/archive` → 确认归档当前营销战役。
+
+### 设计 Brief
+
+- `POST /api/v3/briefs/:month/preview` → 预览保存指定月份的 Brief。
+- `PUT /api/v3/briefs/:month` → 确认保存指定月份的 Brief。
+- `GET /api/v3/briefs/:month/attachments` → 列出指定月份 Brief 的附件。
+- `POST /api/v3/briefs/:month/attachments/preview` → 预览添加 Brief 附件。
+- `POST /api/v3/briefs/:month/attachments/confirm` → 确认添加 Brief 附件。
+- `POST /api/v3/briefs/:month/attachments/:id/remove-preview` → 预览移除 Brief 附件。
+- `GET /api/v3/briefs/:month/attachments/:id/file` → 读取 Brief 附件文件。
+- `POST /api/v3/briefs/:month/export-preview` → 预览同步 Brief 到飞书。
+- `POST /api/v3/briefs/:month/export` → 确认同步 Brief 到飞书。
+
+### 自言自语
+
+- `POST /api/v3/selftalk/sync` → 强制读取自言自语记录。
+- `POST /api/v3/selftalk/digest/preview` → 预览生成周汇总。
+- `POST /api/v3/selftalk/digest` → 确认保存周汇总。
+- `POST /api/v3/selftalk/:id/preview` → 预览修改指定记录。
+- `PATCH /api/v3/selftalk/:id` → 确认修改指定记录。
+- `PATCH /api/v3/selftalk` → 按请求体中的 `id` 确认修改记录。
+
+### 设计参考与过往营销画布
+
+- `GET /api/v3/design-refs/state` → 读取设计参考画布及版本。
+- `GET /api/v3/design-refs/operations/:id` → 查询设计参考保存操作状态。
+- `GET /api/v3/design-refs/saves/:id` → 查询设计参考保存回执。
+- `PUT /api/v3/design-refs` → 保存设计参考画布。
+- `GET /api/v3/design-refs/images/:file` → 读取设计参考图片。
+- `GET /api/v3/refs` → 读取过往营销画布。
+- `POST /api/v3/refs/preview` → 预览修改过往营销画布。
+- `POST /api/v3/refs` → 确认保存过往营销画布。
+- `GET /api/v3/refs/images/:file` → 读取过往营销画布图片。
+- `GET /api/v3/refs/digiworld` → 列出数码世界设计收藏。
+- `GET /api/v3/refs/digiworld/:id/images/:n` → 读取指定收藏条目的图片。
