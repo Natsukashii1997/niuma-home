@@ -281,12 +281,15 @@ test('NMP112-P2-02（续）：同名文件按完整路径区分，分不出的�
   const items = [
     { key: 'class/summary.md#1', object: 'event', values: { type: '回填', summary: 'a' }, evidence: okEv('/root/class/summary.md'), tier: '待验证' },
     { key: 'other/summary.md#1', object: 'event', values: { type: '回填', summary: 'b' }, evidence: okEv('/root/other/summary.md'), tier: '待验证' },
+    { key: 'summary.md#2', object: 'event', values: { type: '回填', summary: 'c' }, evidence: okEv('summary.md'), tier: '待验证' },
   ];
   const conflicts = [{ source: '班主任访谈', about: '时间不一致', sides: [{ value: 'x', key: 'class/summary.md#1' }, { value: 'y', key: 'z' }] }];
   const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts, unknowns: [] }]), { generatedAt: 'x' });
   assert.match(md, /\| 销售总结 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
   assert.match(md, /\| 班主任总结 \| v \| 完整 \| — \| 1：event 1 \| 1 \| 0 \|/);
+  // 只写了文件名、两个来源都可能的，分不出；别的目录下的同名文件两个都不是（#115 NMP115-P2-01 起不再算「分不出」）
   assert.match(md, /\| （归属不明确） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 1：event 1 \| 0 \| 0 \|/);
 });
 
 test('#114 NMP112-P2-07：两个来源同名时各出一行、按路径区分，不重复统计；路径要整段对上，不命中更长路径里的一截', () => {
@@ -312,4 +315,29 @@ test('#114 NMP112-P2-08：已定的规则不计入总表「要常浩定的规则
   const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts: [], unknowns: [], questions: [q('父级自带状态', '常浩 2026-11-30 定'), q('还没定的')] }]), { generatedAt: 'x' });
   assert.match(md, /^\| 试 \| 0 \| 0 \| 0 \| 0 \| 无 \| 0 \| 0 \| 1 \| 0 \|$/m);
   assert.match(md, /\*\*已定\*\*：常浩 2026-11-30 定/);
+});
+
+test('#115 NMP115-P2-01：文件名、扩展名后缀、绝对路径起点都不能绕过完整路径的边界', () => {
+  const ev = (key, file) => ({ key, object: 'event', values: { type: '回填', summary: key }, evidence: okEv(file), tier: '待验证' });
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v', read: '完整' }, { name: '进度', path: '/root/sidebar/progress/', version: 'v', read: '完整' }];
+  const items = [ev('a#1', '/root/sales/summary.md'), ev('b#1', '/root/old-sales/summary.md'), ev('c#1', '/root/sales/summary.md.bak'),
+    ev('d#1', '/root/sidebar/progress/2026-11-18.json'), ev('e#1', '/archive/root/sidebar/progress/file.json'), ev('f#1', '/archive/progress/file.json')];
+  const md = renderReport(buildPreview([{ project: '试', sources, items, conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/, '只有 sales/summary.md 本身归它；old-sales/summary.md、summary.md.bak 不算');
+  assert.match(md, /\| 进度 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/, '只有 /root/sidebar/progress/ 下的文件归它；别的父目录下的同名目录不算');
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 4：event 4 \| 0 \| 0 \|/);
+  // 清单里按文件名主干登记的（没有扩展名），后面照常可以跟扩展名
+  const stem = renderReport(buildPreview([{ project: '试', sources: [{ name: '卡片', path: 'progress/2026-11-18、2026-11-24', version: 'v', read: '完整' }],
+    items: [ev('g#1', '/root/progress/2026-11-18.json')], conflicts: [], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(stem, /\| 卡片 \| v \| 完整 \| — \| 1：event 1 \| 0 \| 0 \|/);
+});
+
+test('#115 NMP115-P3-01、P3-02：同名同路径的来源各自显示自己的版本；重名来源没有路径证据时归「归属不明确」', () => {
+  const sources = [{ name: '总结', path: 'sales/summary.md', version: 'v1', read: '完整' }, { name: '总结', path: 'sales/summary.md', version: 'v2', read: '完整' }];
+  const conflicts = [{ source: '总结', about: '没有路径证据', sides: [{ value: 'x', key: 'k1' }, { value: 'y', key: 'k2' }] }];
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 总结（sales\/summary\.md）（第 1 个） \| v1 \|/);
+  assert.match(md, /\| 总结（sales\/summary\.md）（第 2 个） \| v2 \|/);
+  assert.match(md, /\| （归属不明确） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
+  assert.doesNotMatch(md, /跨来源或没写来源/);
 });

@@ -199,8 +199,7 @@ const fmtCounts = c => Object.entries(c).sort().map(([k, n]) => `${k} ${n}`).joi
 // 最长的并列归「归属不明确」，一个都对不上归「跨来源或没写来源」。冲突、未知写了 source 的，source 是登记过的来源名就用，
 // 不是就把它当文字再比一遍，不会因为名字对不上而从统计里消失。
 // 内部按来源序号归属、按唯一的显示名出行（#114，NMP112-P2-07）：两个来源同名时显示名后面附路径区分，不会出两行相同统计；
-// 标记要整段对上，前后不能紧挨着字母、数字、_ -（前面也不能是 .），sales/summary.md 不会命中 old-sales/summary.md；
-// 目录标记（以 / 结尾）后面照常跟文件名。
+// 标记要整段对上（边界规则见 hit），sales/summary.md 不会命中 old-sales/summary.md；同名又同路径的来源再附序号，显示名保证唯一（NMP115-P3-01）。
 const OTHER = '（跨来源或没写来源）', AMBIGUOUS = '（归属不明确）';
 function attribution(sources) {
   // 清单里来源的「路径」常是描述（「progress/2026-11-18、2026-11-24；drafts/…」），拆出里面的路径和文件名逐个比。
@@ -208,29 +207,46 @@ function attribution(sources) {
   // 每个来源的标记：路径、拆出来的路径片段和文件名。条目文字里对上的标记取最长的那段比：最长的只属于一个来源才归它，
   // 并列最长的算「归属不明确」——这样完整路径自然优先于文件名，公共前缀（如 /Users/…/Application）也不会把所有来源都拉进来。
   const count = countBy(sources, s => s.name);
-  const labels = sources.map((s, i) => (count[s.name] > 1 ? `${s.name}（${s.path ?? `第 ${i + 1} 个`}）` : s.name));
-  const marks = sources.map((s, i) => ({ name: labels[i], marks: [...new Set([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean).flatMap(m => [m, path.basename(m)]).filter(m => m.length > 3))] }));
+  const first = sources.map((s, i) => (count[s.name] > 1 ? `${s.name}（${s.path ?? `第 ${i + 1} 个`}）` : s.name)), seen = countBy(first, x => x);
+  const labels = first.map((label, i) => (seen[label] > 1 ? `${label}（第 ${i + 1} 个）` : label));
+  // 每个标记记着它出自哪段路径（base）：文件名、目录名这类短标记要靠它核对文本里那段路径是不是同一个文件（见 hit）。
+  const marks = sources.map((s, i) => ({ name: labels[i], marks: [...new Map([s.path, ...pieces(s.path), ...pieces(s.name)].filter(Boolean)
+    .flatMap(base => [[base, base], [path.basename(base), base]]).filter(([m]) => m.length > 3).map(([m, base]) => [`${m}\n${base}`, { m, base }])).values()] }));
   const find = raw => {
     const text = String(raw);
-    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => hit(text, x)).map(x => x.length)) })).filter(m => m.len > 0);
+    const best = marks.map(m => ({ name: m.name, len: Math.max(0, ...m.marks.filter(x => hit(text, x.m, x.base)).map(x => x.m.length)) })).filter(m => m.len > 0);
     if (!best.length) return OTHER;
     const top = Math.max(...best.map(m => m.len)), winners = [...new Set(best.filter(m => m.len === top).map(m => m.name))];
     return winners.length === 1 ? winners[0] : AMBIGUOUS;
   };
-  // 只认唯一的来源名；重名的名字分不出是哪个，当文字再比。
+  // 只认唯一的来源名；重名的名字分不出是哪个，当文字再比；文字也分不出（没有路径证据）的归「归属不明确」，不算没写来源（NMP115-P3-02）。
   const names = new Set(sources.filter(s => count[s.name] === 1).map(s => s.name));
+  const byText = (x, raw) => { const found = find(raw); return found === OTHER && count[x?.source] > 1 ? AMBIGUOUS : found; };
   return {
     rows: labels, sourceOf: label => sources[labels.indexOf(label)],
     item: it => (it.key.startsWith('飞书') && names.has(it.key.split(':')[0]) ? it.key.split(':')[0] : find(`${it.evidence?.locator?.path ?? ''} ${it.key}`)),
-    note: x => (x.source && names.has(x.source) ? x.source : find(JSON.stringify(x))),
+    note: x => (x.source && names.has(x.source) ? x.source : byText(x, JSON.stringify(x))),
   };
 }
-// text 里有没有整段的 mark：前后不紧挨着属于路径名的字符。
-function hit(text, mark) {
+// text 里有没有整段对上的 mark（NMP115-P2-01）。mark 是来源路径 base 本身或它的文件名 / 目录名。
+// 后边界：以 / 结尾的目录标记后面照常跟文件名；带扩展名的标记后面不能再接 .xxx（summary.md 不命中 summary.md.bak）；
+// 不带扩展名的（清单里 progress/2026-11-18 这种按文件名主干登记的）后面可以跟扩展名。
+// 前边界：取文本里以这次命中结尾的整段路径，它和 base 必须有一个是另一个按目录层级的尾段：
+// 文本只写了尾段（agumon/档案.md 对 /Users/…/agumon/档案.md）或只写文件名的算数；
+// old-sales/summary.md 对 sales/summary.md、/archive/progress/ 对 /root/sidebar/progress/、/archive/root/sidebar/progress/ 对 /root/sidebar/progress/ 都不算。
+const PATH_CHAR = /[\p{L}\p{N}_.-]/u, NAME_CHAR = /[\p{L}\p{N}_-]/u;
+const trimSlash = x => x.replace(/\/+$/, '');
+// short 是不是 long 按目录层级的尾段；绝对路径（/ 开头）只能和自己相等。
+const tailOf = (long, short) => long === short || (!short.startsWith('/') && long.endsWith(short) && long[long.length - short.length - 1] === '/');
+function hit(text, mark, base) {
+  const dir = mark.endsWith('/'), ext = /\.[^/.]+$/.test(mark), whole = trimSlash(base);
   for (let i = text.indexOf(mark); i >= 0; i = text.indexOf(mark, i + 1)) {
-    const before = text[i - 1] ?? '', after = text[i + mark.length] ?? '';
-    // 以 / 开头的标记本身就从分隔处起，以 / 结尾的是目录，后面本来就跟着文件名，这两头不查。
-    if ((mark.startsWith('/') || !/[\p{L}\p{N}_.-]/u.test(before)) && (mark.endsWith('/') || !/[\p{L}\p{N}_-]/u.test(after))) return true;
+    const end = i + mark.length, after = text[end] ?? '', next = text[end + 1] ?? '';
+    if (!dir && (NAME_CHAR.test(after) || (after === '.' && ext && NAME_CHAR.test(next)))) continue;
+    let start = i;
+    while (start > 0 && (PATH_CHAR.test(text[start - 1]) || text[start - 1] === '/')) start--;
+    const token = trimSlash(text.slice(start, end));
+    if (token && (tailOf(whole, token) || tailOf(token, whole))) return true;
   }
   return false;
 }
