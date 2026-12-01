@@ -8,7 +8,7 @@
 // 删表和 VACUUM 不可逆，回退只能靠那份备份：停服务，把备份放回 work-desk.db，删掉 internal-voice.db。
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VOICE_DB_FILE, VOICE_TABLES, openVoiceDb } from '../server/db.mjs';
@@ -48,9 +48,16 @@ export function migrateVoiceDb({ dataDir, backup, confirm = false, openHolders =
     if (!backup) throw stop('执行必须带 --backup <备份文件>');
     if (existsSync(backup)) throw stop(`备份文件已存在，不覆盖：${backup}`);
 
+    // 备份会写入明文数据库；先确认目录私有，不能在复制期间暴露内容。
+    const backupDir = path.dirname(path.resolve(backup));
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    if ((statSync(backupDir).mode & 0o077) !== 0)
+      throw stop('备份目录必须只有本人可访问（0700），请换一个专用目录');
+
     // 1. 整库备份并核对
     main.prepare('VACUUM INTO ?').run(backup);
-    chmodSync(backup, 0o600);
+    try { chmodSync(backup, 0o600); }
+    catch (error) { rmSync(backup, { force: true }); throw stop(`备份文件权限收紧失败，已删除备份并中止：${error.message}`); }
     const copy = new DatabaseSync(backup, { readOnly: true });
     try {
       if (check(copy) !== 'ok') throw stop('备份文件 quick_check 不过，已中止，主库未改动');

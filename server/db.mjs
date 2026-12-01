@@ -367,6 +367,7 @@ export function openVoiceDb(dir = dataDir) {
   secureDbFiles(dir, [VOICE_DB_FILE]);
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(VOICE_SCHEMA);
+  secureDbFiles(dir, [VOICE_DB_FILE]);
   return db;
 }
 
@@ -411,6 +412,7 @@ export function openDb(dir = dataDir) {
     db.exec("COMMIT");
   } catch (error) { db.exec("ROLLBACK"); db.close(); throw error; }
   seed(db);
+  secureDbFiles(dir, ["work-desk.db", VOICE_DB_FILE]);
   return db;
 }
 

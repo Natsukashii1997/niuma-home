@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { VOICE_SCHEMA } from '../server/db.mjs';
 
 const ymd = (daysAgo, sep = '-') => {
   const d = new Date(); d.setDate(d.getDate() - daysAgo);
@@ -15,14 +16,14 @@ const monthLog = daysAgo => `${ymd(daysAgo).slice(0, 7)}.log`;
 
 // 在临时 HOME / base 里跑真实的 health-check.sh；只把外部边界换成桩：
 // verify-release.sh、sqlite3、df、osascript。不碰真实服务、数据库，也不弹通知。
-function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '', voiceMonthly = '', voiceGaps = '0|', voiceStuck = '0', monthlyEligible = '0' }) {
+function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, failVoiceQuery = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '', voiceMonthly = '', voiceGaps = '0|', voiceStuck = '0', monthlyEligible = '0' }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdesk-health-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const put = (file, text, mode = 0o644) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text, { mode }); };
   put('repo/scripts/health-check.sh', fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url)));
   put('repo/scripts/verify-release.sh', `printf '%s\\n' "${verifyOut}"\nexit ${verifyExit}\n`);
   // .backup 真的落一个文件（或按需失败）；其余查询返回固定文本
-  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *HC_MONTHLY_ELIGIBLE*) printf '%s' "${monthlyEligible}";; *HC_MONTHLY*) printf '%s' "${voiceMonthly}";; *HC_GAP_COUNT*) printf '%s' "${voiceGaps.split('|')[0]}";; *HC_GAPS*) printf '%s' "${voiceGaps.split('|').slice(1).join('|')}";; *HC_STUCK*) printf '%s' "${voiceStuck}";; *chat_pull_runs*) printf '%s' "${voiceWeekly}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
+  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *HC_LABEL_上一周成功记录*) ${failVoiceQuery ? 'echo "sqlite error" >&2; exit 1' : 'printf "%s" "${voiceWeekly}"'};; *HC_LABEL_上一周检查日期*) printf '%s' "${monthlyEligible}";; *HC_LABEL_上月成功记录*) printf '%s' "${voiceMonthly}";; *HC_LABEL_上月检查日期*) printf '%s' "${monthlyEligible}";; *HC_LABEL_历史窗口数量*) printf '%s' "${voiceGaps.split('|')[0]}";; *HC_LABEL_历史窗口列表*) printf '%s' "${voiceGaps.split('|').slice(1).join('|')}";; *HC_LABEL_卡住运行数量*) printf '%s' "${voiceStuck}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
   put('bin/df', `#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x 1 1 ${freeKb} 1%% /\\n'\n`, 0o755);
   put('bin/osascript', `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' "$@" >> "${path.join(root, 'notify.txt')}"\n`, 0o755);
   put('data/work-desk.db', 'db');
@@ -60,12 +61,12 @@ test('巡检全部通过：做今日备份并只留 7 份、裁剪 launchd.log�
 test('内部原声巡检补查月度拉取、历史缺口和卡住运行：各项分别报告', macOnly, t => {
   const base = { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024, voiceAuto: '1', voiceWeekly: '有', monthlyEligible: '1' };
   const good = scenario(t, { ...base, voiceMonthly: '2026-11-01 至 2026-11-30' });
-  assert.match(good.stdout, /上个月月度拉取完整/);
-  assert.match(good.stdout, /没有历史拉取缺口/);
+  assert.match(good.stdout, /上个月月度拉取：2026-11-01 至 2026-11-30/);
+  assert.match(good.stdout, /没有已记录的失败窗口/);
   assert.match(good.stdout, /没有卡住的运行/);
   const bad = scenario(t, { ...base, voiceMonthly: '', voiceGaps: '4|2026-10-01 至 2026-10-07（weekly）\n2026-09-01 至 2026-09-30（monthly）', voiceStuck: '2' });
   assert.match(bad.log, /上个月月度拉取还没完整成功/);
-  assert.match(bad.log, /有 4 个历史窗口没有完整成功/);
+  assert.match(bad.log, /有 4 个已记录的周 \/ 月窗口一直没成功/);
   assert.match(bad.log, /超过 6 小时仍未结束/);
 });
 
@@ -84,14 +85,71 @@ test('巡检有项不过：昨天缺记录、备份失败都算，退出码 1，
   assert.deepEqual(r.notify.trim().split('\n').slice(1, 2), ['未通过 5 项：错误日志不为空（1 行）']);
 });
 
-test('内部原声自动拉取开着时查最近 8 天完整成功（done）的每周拉取：有就记一行，没有算不过；关着不查', macOnly, t => {
-  const base = { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024 };
+test('内部原声自动拉取开着时缺少上一周 done 会报错；关着不查', macOnly, t => {
+  const base = { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024, monthlyEligible: '1' };
   const off = scenario(t, base);
   assert.doesNotMatch(off.stdout, /内部原声/);
-  const pulled = scenario(t, { ...base, voiceAuto: '1', voiceWeekly: '2026-11-02 至 2026-11-08（done）' });
-  assert.equal(pulled.status, 0);
-  assert.match(pulled.stdout, /✓ 内部原声每周拉取：2026-11-02 至 2026-11-08（done）/);
-  const missing = scenario(t, { ...base, voiceAuto: '1' });
+  const missing = scenario(t, { ...base, voiceAuto: '1', voiceMonthly: '2026-11-01 至 2026-11-30' });
   assert.equal(missing.status, 1);
-  assert.match(missing.log, /内部原声 8 天内没有完整成功的每周拉取/);
+  assert.match(missing.log, /内部原声上一周没有完整成功的每周拉取/);
+});
+
+test('巡检 SQL 失败必须记为失败，不能落到正常结果', macOnly, t => {
+  const r = scenario(t, { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024, voiceAuto: '1', failVoiceQuery: true });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.log, /内部原声巡检查询失败：上一周成功记录/);
+});
+
+function realSqliteScenario(t, inserts) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdesk-health-sqlite-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = (file, text, mode = 0o644) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text, { mode }); };
+  put('repo/scripts/health-check.sh', fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url)));
+  put('repo/scripts/verify-release.sh', 'echo "✓ 发布回读"\n');
+  put('bin/df', '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/x 1 1 99999999 1% /"\n', 0o755);
+  put('bin/osascript', '#!/bin/sh\ncat >/dev/null\n', 0o755);
+  const main = path.join(root, 'data/work-desk.db'), voice = path.join(root, 'data/internal-voice.db');
+  fs.mkdirSync(path.dirname(main), { recursive: true });
+  const sqlite = (file, sql) => {
+    const result = spawnSync('/usr/bin/sqlite3', [file, sql], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  sqlite(main, "CREATE TABLE settings(key TEXT,value TEXT); INSERT INTO settings VALUES('internal_voice_auto','1');");
+  sqlite(voice, `${VOICE_SCHEMA} INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('monthly',date('now','localtime','start of month','-1 month'),date('now','localtime','start of month','-1 day'),'done','now'); ${inserts}`);
+  put('home/Library/LaunchAgents/cn.niuma-home.server.plist', `<plist><dict><key>EnvironmentVariables</key><dict><key>WORKDESK_DATA_DIR</key><string>${path.join(root, 'data')}</string></dict></dict></plist>`);
+  const result = spawnSync('/bin/bash', [path.join(root, 'repo/scripts/health-check.sh')], { encoding: 'utf8', env: { ...process.env, HOME: path.join(root, 'home'), NIUMA_BASE: path.join(root, 'base'), NIUMA_LABEL: 'cn.niuma-home.server', PATH: `${path.join(root, 'bin')}:/usr/bin:/bin` } });
+  const log = fs.readdirSync(path.join(root, 'base/evidence/health')).filter(name => name.endsWith('.log')).map(name => fs.readFileSync(path.join(root, 'base/evidence/health', name), 'utf8')).join('');
+  return { ...result, log };
+}
+
+test('真实 sqlite3 按上一周范围检查 done，忽略更早和失败记录', macOnly, t => {
+  // 预期区间在 JS 里独立算（不借用脚本的 SQL 写法），周一为一周开始；周一、周二宽限，周三到周日检查。
+  const day = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-'); };
+  const sinceMonday = (new Date().getDay() + 6) % 7, eligible = sinceMonday >= 2;
+  const week = back => [day(-sinceMonday - 7 * back), day(-sinceMonday - 7 * back + 6)];
+  const [lastMonday, lastSunday] = week(1);
+  const row = (state, back = 1) => `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','${week(back)[0]}','${week(back)[1]}','${state}','now');`;
+  const exact = realSqliteScenario(t, row('done'));
+  assert.equal(exact.status, 0, exact.stdout + exact.stderr);
+  if (eligible) assert.ok(exact.stdout.includes(`内部原声每周拉取：${lastMonday} 至 ${lastSunday}（done）`), exact.stdout);
+  const thisWeekOnly = realSqliteScenario(t, row('done', 0));
+  assert.equal(thisWeekOnly.status === 0, !eligible, '本周的记录不能当成上一周：' + thisWeekOnly.stdout);
+  const onlyOld = realSqliteScenario(t, row('done', 2));
+  assert.equal(onlyOld.status === 0, !eligible, onlyOld.stdout + onlyOld.stderr);
+  const failed = realSqliteScenario(t, row('partial') + row('failed'));
+  assert.equal(failed.status === 0, !eligible, failed.stdout + failed.stderr);
+  const doneAndOldFailure = realSqliteScenario(t, row('done') + row('failed'));
+  assert.equal(doneAndOldFailure.status, 0, doneAndOldFailure.stdout + doneAndOldFailure.stderr);
+});
+
+test('巡检「上一周」的日期表达式：一周七天每天算出的都是上周一至上周日', macOnly, () => {
+  // 从脚本里取出真正用的表达式，把 'now','localtime' 换成固定日期逐天核对，不依赖今天是星期几。
+  const script = fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url), 'utf8');
+  const from = script.match(/range_from=(date\('now','localtime'[^)]*\))/)[1], to = script.match(/AND range_to=(date\('now','localtime','-6 days'[^)]*\))/)[1];
+  for (const [today, monday, sunday] of [['2026-11-30', '2026-11-23', '2026-11-29'], ['2026-12-01', '2026-11-23', '2026-11-29'], ['2026-12-02', '2026-11-23', '2026-11-29'],
+    ['2026-12-03', '2026-11-23', '2026-11-29'], ['2026-12-04', '2026-11-23', '2026-11-29'], ['2026-12-05', '2026-11-23', '2026-11-29'], ['2026-12-06', '2026-11-23', '2026-11-29'], ['2026-12-07', '2026-11-30', '2026-12-06']]) {
+    const sql = `SELECT ${from.replace("'now','localtime'", `'${today}'`)} || '|' || ${to.replace("'now','localtime'", `'${today}'`)};`;
+    assert.equal(spawnSync('/usr/bin/sqlite3', [':memory:', sql], { encoding: 'utf8' }).stdout.trim(), `${monday}|${sunday}`, today);
+  }
 });

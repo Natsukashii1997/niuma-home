@@ -729,6 +729,43 @@ test('#55-4 第一遍翻完后上游补进超过一页的新会话：补扫要�
   assert.equal(voiceDbFor(db).prepare("SELECT COUNT(DISTINCT conversation_id) n FROM chat_messages").get().n, 220);
 });
 
+function changingListApi(alwaysChange) {
+  const conversations = Array.from({ length: 100 }, (_, i) => ({ id: `c${i}`, external_userid: `w${i}`, external_name: `会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' }));
+  let changes = 0;
+  const page = (items, q, key = 'size') => { const n = Number(q.get(key) || 100), p = Number(q.get('page') || 1); return { items: items.slice((p - 1) * n, p * n), total: items.length, total_page: Math.max(1, Math.ceil(items.length / n)) }; };
+  const fetchImpl = async url => {
+    const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
+    if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], q, 'limit'));
+    if (u.pathname.endsWith('/room/conversation/list')) return ok(page([], q));
+    if (u.pathname.endsWith('/customer/conversation/list')) {
+      const data = page(conversations, q);
+      if (q.get('page') === '1' && (alwaysChange || changes === 0)) {
+        changes++;
+        conversations.unshift({ id: `new${changes}`, external_userid: `wn${changes}`, external_name: '新会话', staff_remark: '', last_msg_time: '2026-11-10 09:00:00' });
+      }
+      return ok(data);
+    }
+    if (u.pathname === '/api/chats/by/conversation/message/list') return ok(page([{ msg_id: `${q.get('conversation_id')}-m`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }], q));
+    return { status: 404, json: async () => ({}) };
+  };
+  return { fetchImpl };
+}
+
+test('会话列表翻页时总数变化：整遍重来并收进新会话', async t => {
+  const db = database(t), voice = voiceFor(db, changingListApi(false));
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  assert.equal(voice.status().runs[0].state, 'done');
+  assert.equal(voiceDbFor(db).prepare("SELECT COUNT(*) n FROM chat_conversations WHERE id LIKE 'new%'").get().n, 1);
+});
+
+test('会话列表每遍总数都变化：重试耗尽后记 partial 和 listsUnstable', async t => {
+  const db = database(t), voice = voiceFor(db, changingListApi(true));
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  const run = voice.status().runs[0];
+  assert.equal(run.state, 'partial', JSON.stringify(run));
+  assert.ok(run.stats.listsUnstable >= 1, JSON.stringify(run.stats));
+});
+
 test('#55-4 每一轮补扫都冒出新会话、到上限仍不稳定：不能记 done，记 partial 并说明会话列表在变化', async t => {
   const db = database(t), voice = voiceFor(db, growingApi(pass => [{ id: `g${pass}`, external_userid: `wg${pass}`, external_name: `又来${pass}`, staff_remark: '', last_msg_time: '2026-11-10 09:00:00' }]));
   await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;

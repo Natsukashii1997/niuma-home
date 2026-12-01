@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -72,4 +72,16 @@ test("打开数据库时收紧数据目录、主库和会话库权限；已有�
   const reopened = openDb(dir); t.after(() => reopened.close());
   assert.equal(mode(dir), 0o700);
   assert.equal(mode(path.join(dir, "work-desk.db")), 0o600);
+});
+
+test("打开启用 WAL 的数据库时，收紧初始化后生成的 -wal 和 -shm 文件", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "work-desk-wal-mode-"));
+  const db = openDb(dir);
+  db.exec("PRAGMA journal_mode=WAL;");
+  db.prepare("INSERT INTO settings (key,value) VALUES ('wal-test','1')").run();
+  db.close();
+  const main = path.join(dir, 'work-desk.db');
+  for (const suffix of ['-wal', '-shm']) if (existsSync(main + suffix)) chmodSync(main + suffix, 0o644);
+  const reopened = openDb(dir); t.after(() => reopened.close());
+  for (const suffix of ['-wal', '-shm']) if (existsSync(main + suffix)) assert.equal(statSync(main + suffix).mode & 0o777, 0o600, suffix);
 });

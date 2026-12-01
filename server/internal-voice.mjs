@@ -141,7 +141,10 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
     let total;
     for (let page = 1; ; page++) {
       const d = await readPage(path, size, auth, page);
-      if (total !== undefined && d.total !== total) throw fail(502, 'LUMIST_INVALID_PAGE', '会话存档翻页期间总数变化，请重新拉取');
+      if (total !== undefined && d.total !== total) {
+        const listChanged = path.includes('/conversation/list');
+        throw fail(502, listChanged ? 'LUMIST_LIST_CHANGED' : 'LUMIST_INVALID_PAGE', '会话存档翻页期间总数变化，请重新拉取');
+      }
       total = d.total;
       if (each(d.items) === false || page >= d.total_page) return;
     }
@@ -208,14 +211,23 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
             }
             return !older;
           };
-          await pages(path, 'size=100', auth, take);
-          let stable = false;
-          for (let round = 0; round < 5; round++) {
-            fresh = 0;
-            await pages(path, 'size=100', auth, take);
-            if (!fresh) { stable = true; break; }
+          let stable = false, changes = 0;
+          while (!stable) {
+            try {
+              // 总数变化时整遍重来；首遍和后续补扫共用最多 5 次重试额度。
+              await pages(path, 'size=100', auth, take);
+              for (let round = 0; round < 5; round++) {
+                fresh = 0;
+                await pages(path, 'size=100', auth, take);
+                if (!fresh) { stable = true; break; }
+              }
+              if (!stable) { stats.listsUnstable++; stable = true; }
+            } catch (error) {
+              if (error.code !== 'LUMIST_LIST_CHANGED') throw error;
+              changes++;
+              if (changes > 5) { stats.listsUnstable++; stable = true; }
+            }
           }
-          if (!stable) stats.listsUnstable++;
         }
       }), () => aborted);
       if (aborted) throw aborted;
