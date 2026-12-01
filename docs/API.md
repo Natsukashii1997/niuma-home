@@ -587,7 +587,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 ### 工作台状态与配置
 
 - `GET /api/v3/status` → 读取各数据源状态。
-- `GET /api/v3/settings` → 读取设置页中的 AI 接入状态与配置。
+- `GET /api/v3/settings` → 读取工作台设置项（默认值、已保存值与只读字段）。
 - `GET /api/v3/codex-reset` → 读取 Codex 重置信息。
 
 ### 策略背景卡

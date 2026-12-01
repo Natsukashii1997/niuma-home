@@ -40,9 +40,11 @@ function unmatchedDocumentedRoutes(source, routes) {
 }
 
 function undocumentedAppRoutes(source, routes) {
-  const documented = documentedApiRoutes(source);
-  return routes.filter(route => route.pattern.startsWith('/api/') && !documented.some(({ method, path }) =>
-    method === route.method && route.re.test(path)));
+  const normalizeTemplate = template => template.replace(/:([A-Za-z_]\w*)/g, ':param');
+  const documented = new Set(documentedApiRoutes(source).map(({ method, template }) =>
+    `${method} ${normalizeTemplate(template)}`));
+  return routes.filter(route => route.pattern.startsWith('/api/') &&
+    !documented.has(`${route.method} ${normalizeTemplate(route.pattern)}`));
 }
 
 // 文档保留的历史接口：下线原因与文档章节同步，不能用宽泛规则排除。
@@ -105,6 +107,16 @@ test('API 登记册覆盖所有已注册接口', t => {
   const routes = appRoutes(db), source = readFileSync(new URL('../docs/API.md', import.meta.url), 'utf8');
   const missing = undocumentedAppRoutes(source, routes);
   assert.deepEqual(missing, [], `路由未登记到 API.md：${missing.map(({ method, pattern }) => `${method} ${pattern}`).join('、')}`);
+});
+
+test('API 登记册反向检查区分静态路径与动态路径模板', () => {
+  const routes = [route('POST', '/api/v3/selftalk/:id/preview', () => {})];
+  const staticCollision = '`POST /api/v3/selftalk/digest/preview`';
+  assert.deepEqual(undocumentedAppRoutes(staticCollision, routes).map(({ method, pattern }) => `${method} ${pattern}`), [
+    'POST /api/v3/selftalk/:id/preview',
+  ]);
+  const differentParameterName = '`POST /api/v3/selftalk/:key/preview`';
+  assert.deepEqual(undocumentedAppRoutes(differentParameterName, routes), []);
 });
 
 test('API 文档路由检查能报出未注册的新接口', () => {
