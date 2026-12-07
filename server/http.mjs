@@ -73,7 +73,7 @@ export function match(routes, method, pathname) {
 }
 
 // 尚未实现的接口统一返回 501 + 派单编号。
-export const pending = (task) => (req, res) => json(res, 501, { error: `未实现，见 docs/tasks/${task}.md`, task });
+export const pending = (task) => Object.assign((req, res) => json(res, 501, { error: `未实现，见 docs/tasks/${task}.md`, task }), { pending: task });
 
 // 全部路由都没匹配上时怎么回：/api/v3/* 回 501（v3 页面先做界面、接口后补时的占位），其余回 404。
 // 写在路由表外面，和注册顺序无关：以前是排在表尾的一组兜底路由，新模块注册在它后面就被它抢走（L-20、#73）。
