@@ -16,14 +16,14 @@ const monthLog = daysAgo => `${ymd(daysAgo).slice(0, 7)}.log`;
 
 // 在临时 HOME / base 里跑真实的 health-check.sh；只把外部边界换成桩：
 // verify-release.sh、sqlite3、df、osascript。不碰真实服务、数据库，也不弹通知。
-function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, failVoiceQuery = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '', voiceMonthly = '', voiceGaps = '0|', voiceStuck = '0', monthlyEligible = '0' }) {
+function scenario(t, { verifyExit, verifyOut, sqlite, freeKb, backupFail = false, failVoiceQuery = false, logLines = [], dailyBackups = 0, launchdLines = 0, voiceAuto = '', voiceWeekly = '', voiceMonthly = '', voiceGaps = '0|', voiceStuck = '0', monthlyEligible = '0', weekEligible = monthlyEligible }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdesk-health-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const put = (file, text, mode = 0o644) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text, { mode }); };
   put('repo/scripts/health-check.sh', fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url)));
   put('repo/scripts/verify-release.sh', `printf '%s\\n' "${verifyOut}"\nexit ${verifyExit}\n`);
   // .backup 真的落一个文件（或按需失败）；其余查询返回固定文本
-  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *HC_LABEL_上一周成功记录*) ${failVoiceQuery ? 'echo "sqlite error" >&2; exit 1' : 'printf "%s" "${voiceWeekly}"'};; *HC_LABEL_上一周检查日期*) printf '%s' "${monthlyEligible}";; *HC_LABEL_上月成功记录*) printf '%s' "${voiceMonthly}";; *HC_LABEL_上月检查日期*) printf '%s' "${monthlyEligible}";; *HC_LABEL_历史窗口数量*) printf '%s' "${voiceGaps.split('|')[0]}";; *HC_LABEL_历史窗口列表*) printf '%s' "${voiceGaps.split('|').slice(1).join('|')}";; *HC_LABEL_卡住运行数量*) printf '%s' "${voiceStuck}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
+  put('bin/sqlite3', `#!/bin/sh\ncase "$*" in *internal_voice_auto*) printf '%s' "${voiceAuto}";; *HC_LABEL_上一周成功记录*) ${failVoiceQuery ? 'echo "sqlite error" >&2; exit 1' : `printf "%s" "${voiceWeekly}"`};; *HC_LABEL_上一周检查日期*) printf '%s' "${weekEligible}";; *HC_LABEL_上月成功记录*) printf '%s' "${voiceMonthly}";; *HC_LABEL_上月检查日期*) printf '%s' "${monthlyEligible}";; *HC_LABEL_历史窗口数量*) printf '%s' "${voiceGaps.split('|')[0]}";; *HC_LABEL_历史窗口列表*) printf '%s' "${voiceGaps.split('|').slice(1).join('|')}";; *HC_LABEL_卡住运行数量*) printf '%s' "${voiceStuck}";; *".backup "*) f=$(printf '%s' "$*" | sed "s/.*\\.backup '\\(.*\\)'.*/\\1/"); ${backupFail ? 'echo "Error: unable to open database file"; exit 1' : 'printf "db" > "$f"'};; *) printf '%s\\n' "${sqlite}";; esac\n`, 0o755);
   put('bin/df', `#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x 1 1 ${freeKb} 1%% /\\n'\n`, 0o755);
   put('bin/osascript', `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' "$@" >> "${path.join(root, 'notify.txt')}"\n`, 0o755);
   put('data/work-desk.db', 'db');
@@ -83,6 +83,23 @@ test('巡检有项不过：昨天缺记录、备份失败都算，退出码 1，
   assert.match(r.log, /未通过 5 项/);
   for (const line of ['错误日志不为空', '数据库完整性检查不过', '磁盘只剩 1 GB', '每日备份失败', '没有巡检记录，launchd 可能没跑']) assert.ok(r.log.includes(line), line);
   assert.deepEqual(r.notify.trim().split('\n').slice(1, 2), ['未通过 5 项：错误日志不为空（1 行）']);
+});
+
+test('内部原声上一周有 done 时每天都记成功一行；周、月未到检查日期时各记一行且不算失败', macOnly, t => {
+  // 真实 sqlite3 那条用例周一、周二不断言成功一行（宽限期），这里用桩把检查日期固定下来，每天都跑（#122）。
+  const base = { verifyExit: 0, verifyOut: '✓', sqlite: 'ok', freeKb: 10 * 1024 * 1024, voiceAuto: '1', voiceMonthly: '2026-11-01 至 2026-11-30', monthlyEligible: '1' };
+  const pulled = scenario(t, { ...base, voiceWeekly: '2026-11-30 至 2026-12-06（done）' });
+  assert.equal(pulled.status, 0, pulled.stdout);
+  assert.match(pulled.stdout, /✓ 内部原声每周拉取：2026-11-30 至 2026-12-06（done）/);
+  const weekGrace = scenario(t, { ...base, weekEligible: '0' });
+  assert.equal(weekGrace.status, 0, weekGrace.stdout);
+  assert.match(weekGrace.stdout, /✓ 内部原声每周拉取尚未到检查日期/);
+  assert.doesNotMatch(weekGrace.log, /上一周没有完整成功/);
+  assert.match(weekGrace.stdout, /✓ 内部原声上个月月度拉取：2026-11-01 至 2026-11-30/);
+  const monthGrace = scenario(t, { ...base, voiceWeekly: '2026-11-30 至 2026-12-06（done）', voiceMonthly: '', monthlyEligible: '0', weekEligible: '1' });
+  assert.equal(monthGrace.status, 0, monthGrace.stdout);
+  assert.match(monthGrace.stdout, /✓ 内部原声月度拉取尚未到检查日期/);
+  assert.doesNotMatch(monthGrace.log, /上个月月度拉取还没完整成功/);
 });
 
 test('内部原声自动拉取开着时缺少上一周 done 会报错；关着不查', macOnly, t => {
