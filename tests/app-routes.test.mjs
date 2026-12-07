@@ -21,7 +21,7 @@ function documentedRoutes(source) {
     for (const parts of paths) {
       const template = parts.join('/');
       const path = template.replace(/:([A-Za-z_]\w*)/g, (_, key) => PARAMETER_EXAMPLES[key] || 'x1');
-      found.set(`${item[1]} ${path}`, { method: item[1], path, template });
+      found.set(`${item[1]} ${template}`, { method: item[1], path, template });
     }
   }
   return [...found.values()];
@@ -45,6 +45,11 @@ function undocumentedAppRoutes(source, routes) {
     `${method} ${normalizeTemplate(template)}`));
   return routes.filter(route => route.pattern.startsWith('/api/') &&
     !documented.has(`${route.method} ${normalizeTemplate(route.pattern)}`));
+}
+
+function unsupportedAppRoutePatterns(routes) {
+  const supportedPattern = /^\/api\/(?:[A-Za-z0-9._-]+|:[A-Za-z_]\w*)(?:\/(?:[A-Za-z0-9._-]+|:[A-Za-z_]\w*))*$/;
+  return routes.filter(route => route.pattern.startsWith('/api/') && !supportedPattern.test(route.pattern));
 }
 
 // 文档保留的历史接口：下线原因与文档章节同步，不能用宽泛规则排除。
@@ -117,6 +122,26 @@ test('API 登记册反向检查区分静态路径与动态路径模板', () => {
   ]);
   const differentParameterName = '`POST /api/v3/selftalk/:key/preview`';
   assert.deepEqual(undocumentedAppRoutes(differentParameterName, routes), []);
+});
+
+test('API 登记册按方法和路径模板去重，保留参数路径与静态路径', () => {
+  const synthetic = '`GET /api/v3/items/:id` 与 `GET /api/v3/items/x1`';
+  const routes = [
+    route('GET', '/api/v3/items/:id', () => {}),
+    route('GET', '/api/v3/items/x1', () => {}),
+  ];
+  assert.deepEqual(undocumentedAppRoutes(synthetic, routes), []);
+});
+
+test('API 路由模板只允许静态段和名字参数', t => {
+  assert.ok(process.env.WORKDESK_DATA_DIR, '必须使用隔离数据');
+  const dir = mkdtempSync(path.join(process.env.WORKDESK_DATA_DIR, 'route-template-patterns-')), db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const unsupported = unsupportedAppRoutePatterns(appRoutes(db));
+  assert.deepEqual(unsupported, [], `路由模板出现静态段和 :名字 参数以外的写法，新写法要先扩展 tests/app-routes.test.mjs 的模板比较：${unsupported.map(({ method, pattern }) => `${method} ${pattern}`).join('、')}`);
+
+  const unusual = route('GET', '/api/v3/x/(a|b)', () => {});
+  assert.deepEqual(unsupportedAppRoutePatterns([unusual]), [unusual]);
 });
 
 test('API 文档路由检查能报出未注册的新接口', () => {
