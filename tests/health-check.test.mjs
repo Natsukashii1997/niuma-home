@@ -99,6 +99,7 @@ test('内部原声上一周有 done 时每天都记成功一行；周、月未�
   const monthGrace = scenario(t, { ...base, voiceWeekly: '2026-11-30 至 2026-12-06（done）', voiceMonthly: '', monthlyEligible: '0', weekEligible: '1' });
   assert.equal(monthGrace.status, 0, monthGrace.stdout);
   assert.match(monthGrace.stdout, /✓ 内部原声月度拉取尚未到检查日期/);
+  assert.match(monthGrace.stdout, /✓ 内部原声每周拉取：2026-11-30 至 2026-12-06（done）/, '月度宽限时周检查照常进行，两个检查日期互不影响');
   assert.doesNotMatch(monthGrace.log, /上个月月度拉取还没完整成功/);
 });
 
