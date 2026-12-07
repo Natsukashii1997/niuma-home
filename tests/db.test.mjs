@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { toPromo } from "../server/feishu-import.mjs";
-import { openDb, savePromo, listPromos, listPlans } from "../server/db.mjs";
+import { openDb, openVoiceDb, savePromo, listPromos, listPlans } from "../server/db.mjs";
 
 const fields = ["月份", "业务线", "续费活动", "SKU名称", "正价价格", "新签活动", "试听价格", "填写日期"];
 const row = ["09", ["大学辅导"], "", ["学考无忧Pass"], "1门85折，2门及以上8折", "无", "¥599", "2026-09-01T00:00:00.000+08:00"];
@@ -58,4 +58,30 @@ test("旧库升级：promos、plans 补上特殊活动列，已有行记「无�
   assert.deepEqual(listPlans(db).map((r) => ({ ...r })), [{ month: "2026-09", line: "大学辅导", special: "无", savedAt: "t" }]);
   db.close();
   openDb(dir).close(); // 再次打开不重复加列
+});
+
+test("打开数据库时收紧数据目录、主库和会话库权限；已有宽权限也收紧", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "work-desk-mode-"));
+  const db = openDb(dir); t.after(() => db.close());
+  openVoiceDb(dir).close();
+  const mode = file => statSync(file).mode & 0o777;
+  assert.equal(mode(dir), 0o700);
+  assert.equal(mode(path.join(dir, "work-desk.db")), 0o600);
+  assert.equal(mode(path.join(dir, "internal-voice.db")), 0o600);
+  chmodSync(dir, 0o755); chmodSync(path.join(dir, "work-desk.db"), 0o644);
+  const reopened = openDb(dir); t.after(() => reopened.close());
+  assert.equal(mode(dir), 0o700);
+  assert.equal(mode(path.join(dir, "work-desk.db")), 0o600);
+});
+
+test("打开启用 WAL 的数据库时，收紧初始化后生成的 -wal 和 -shm 文件", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "work-desk-wal-mode-"));
+  const db = openDb(dir);
+  db.exec("PRAGMA journal_mode=WAL;");
+  db.prepare("INSERT INTO settings (key,value) VALUES ('wal-test','1')").run();
+  db.close();
+  const main = path.join(dir, 'work-desk.db');
+  for (const suffix of ['-wal', '-shm']) if (existsSync(main + suffix)) chmodSync(main + suffix, 0o644);
+  const reopened = openDb(dir); t.after(() => reopened.close());
+  for (const suffix of ['-wal', '-shm']) if (existsSync(main + suffix)) assert.equal(statSync(main + suffix).mode & 0o777, 0o600, suffix);
 });
