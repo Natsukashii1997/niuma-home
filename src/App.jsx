@@ -8,6 +8,7 @@ import VoicePage from "./modules/voice/VoicePage.jsx";
 import BrandPage from "./modules/brand/BrandPage.jsx";
 import BusinessPage from "./modules/business/BusinessPage.jsx";
 import ProjectsPage, { MentorPage } from "./modules/projects/ProjectsPage.jsx";
+import PmPage from "./modules/pm/PmPage.jsx";
 import KnowledgePage from "./modules/kb/KnowledgePage.jsx";
 import AssistantsPage from "./modules/assistants/AssistantsPage.jsx";
 import ReportsPage from "./modules/reports/ReportsPage.jsx";
@@ -36,8 +37,10 @@ const MODULES = [
   { key: "kb", label: "飞书知识库", icon: "kb", Page: KnowledgePage },
 ];
 const SETTINGS = { key: "settings", label: "设置", icon: "settings", Page: SettingsPage };
+// 有地址、不进侧栏的页面：项目状态中心试用期挂在 #/pm，入口切换（规划 §7 门 D）前不进侧栏、不进 ⌘K。
+const HIDDEN = [{ key: "pm", label: "项目状态中心", icon: "project", Page: PmPage }];
 
-const moduleOf = (key) => (key === "settings" ? SETTINGS : MODULES.find((m) => m.key === key) || MODULES[0]);
+const moduleOf = (key) => (key === "settings" ? SETTINGS : MODULES.find((m) => m.key === key) || HIDDEN.find((m) => m.key === key) || MODULES[0]);
 
 // 同一模块内换子页直接切换；换模块时用像素溶解（③，v3 缩短为 3 帧）。
 function useDisplayedRoute(route) {

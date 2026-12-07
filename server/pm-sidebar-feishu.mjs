@@ -139,15 +139,25 @@ export function mapSidebar(read) {
       const refs = { parent: level === '小需求' ? key('功能清单', parent) : m ? `飞书功能清单:${tables.功能清单.tableId}:模块:${m}` : null, ...(v && v !== '待定' && { milestone: `飞书功能清单:${tables.功能清单.tableId}:版本:${v}` }) };
       const item = { key: key('功能清单', r.id), object: 'requirement', values, refs, evidence: ev('功能清单', r), tier: '待验证' };
       const dev = devStatus(one(r.开发状态), v), launch = day(r.实际上线日期), accept = one(r.上线验收);
+      // 叶子字段：开发状态、上线日期以飞书为准（外部权威字段），上线验收按对应表取值。
+      const leafFields = (target, vals) => {
+        target.external = { dev_status: { raw: one(r.开发状态), value: dev.value }, launch_date: { raw: r.实际上线日期 ?? null, value: launch } };
+        if (dev.inferred) count(dev.rule, one(r.开发状态), dev.value);
+        if (accept != null) { if (ACCEPT[accept]) vals.acceptance = ACCEPT[accept]; else unknown('功能清单', `${r.编号} 上线验收「${accept}」`, '没有对应取值'); }
+      };
+      items.push(item);
       if (hasKids.has(r.id)) {
         // 父级不存开发状态等叶子字段（§6.2），飞书上自带的值只作对照。
         item.parentOwn = { 开发状态: one(r.开发状态), 实际上线日期: launch, 上线验收: accept, 计划上线: day(r.计划上线), 版本: v };
-      } else {
-        item.external = { dev_status: { raw: one(r.开发状态), value: dev.value }, launch_date: { raw: r.实际上线日期 ?? null, value: launch } };
-        if (dev.inferred) count(dev.rule, one(r.开发状态), dev.value);
-        if (accept != null) { if (ACCEPT[accept]) values.acceptance = ACCEPT[accept]; else unknown('功能清单', `${r.编号} 上线验收「${accept}」`, '没有对应取值'); }
-      }
-      items.push(item);
+        // 常浩 2026-11-30 定（NMP112-P2-05）：自带开发状态 / 上线日期 / 上线验收的，下面补一个「基础版」叶子承接这些值；
+        // 自然键「<父级自然键>:基础版」，证据和来源仍指向同一条飞书记录（#117 审查 NMP117-P1-02）。
+        if (one(r.开发状态) || r.实际上线日期 || accept) {
+          const base = { level: '小需求', title: `${values.title}（基础版）`, source: `飞书功能清单 ${r.编号}（父级自带的状态）`, ...(values.workstream && { workstream: values.workstream }) };
+          const leaf = { key: `${item.key}:基础版`, object: 'requirement', values: base, refs: { parent: item.key, ...(refs.milestone && { milestone: refs.milestone }) }, evidence: ev('功能清单', r), tier: '待验证', note: '基础版叶子：承接有子项的功能点在飞书上自带的开发状态、上线日期、上线验收' };
+          leafFields(leaf, base);
+          items.push(leaf);
+        }
+      } else leafFields(item, values);
     }
     // 飞书上有子项的功能点自己也带开发状态、上线日期（基础版先上线，子项是后续改进）。牛马之家父级只显示汇总（§6.2），
     // 这些值放不进去，交常浩定怎么承接，不在预览里自己选。

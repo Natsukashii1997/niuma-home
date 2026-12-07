@@ -4,7 +4,7 @@
 // 常浩在页面上直接改的内容也先生成一份提交（origin=page，submitOwner）当预览，再走同一个 confirm（#105）。
 import { createHash, randomBytes } from 'node:crypto';
 import { failure } from './http.mjs';
-import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
+import { PM_TYPES, TIERS, SOURCE_SYSTEMS, LOCATOR_KEYS, LOCAL_FILE_ANCHORS, SOURCE_LOCATOR_KEYS, LOCATOR_AGENT_HIDDEN, locatorKeys, locatorValueError, isHttpUrl, EVENT_TYPES, METRIC_DEFINITION_FIELDS, OWNER, typeOf, fieldError, agentMay } from './pm-model.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = (status, message, extra) => Object.assign(failure(status, message), extra);
@@ -32,12 +32,34 @@ export function evidenceError(ev, { agent = false, owner = false } = {}) {
   const miss = LOCATOR_KEYS[ev.sourceSystem].filter(k => !filled(loc[k]));
   if (miss.length) return `「${ev.sourceSystem}」证据的定位缺：${miss.join('、')}`;
   if (ev.sourceSystem === '本地文件' && !LOCAL_FILE_ANCHORS.some(k => filled(loc[k]))) return `本地文件证据要写 ${LOCAL_FILE_ANCHORS.join(' / ')} 之一`;
+  const extra = Object.keys(loc).filter(k => !locatorKeys(ev.sourceSystem).includes(k));
+  if (extra.length) return `「${ev.sourceSystem}」证据的定位只能写 ${locatorKeys(ev.sourceSystem).join('、')}，不收 ${extra.join('、')}（原文放 excerpt）`;
+  // 每个值按键本身的格式收（#111 审查 NMP111-P1-03）：合法键名下放一句原话也不收。
+  const bad = Object.entries(loc).map(([k, v]) => [k, locatorValueError(k, v)]).filter(([, e]) => e);
+  if (bad.length) return `证据定位的值格式不对（定位只写坐标，原文放 excerpt）：${bad.map(([k, e]) => `${k} 要是${e}`).join('；')}`;
   const tier = ev.tier ?? '待验证';
   if (!TIERS.includes(tier)) return `档位只能是：${TIERS.join(' / ')}`;
   if (agent && tier !== '待验证') return tier === '已确认' ? '「已确认」档位只由常浩在页面确认产生，智能体交的证据一律「待验证」' : '智能体交的证据一律「待验证」，不能自选档位';
   if (tier === '已确认' && !owner && (!filled(ev.verifiedBy) || !filled(ev.verifiedAt))) return '「已确认」证据要写核实人和核实时间';
   if (ev.excerpt && [...ev.excerpt].length > 300) return '摘录不超过 300 字';
+  // 证据自身的链接和定位里的 url 一样只收 http(s)（#111 审查 NMP111-P2-06）。
+  if (ev.url != null && !isHttpUrl(ev.url)) return '证据链接要是 http(s) 链接（不含空白，不超过 300 字）';
   return null;
+}
+
+// 时间统一成 UTC 的 ISO 字符串，排序、筛选按真实时间（#111 审查 NMP111-P2-02）。只写日期的按北京时间当天 0 点；
+// 带时间的必须写时区（Z 或 ±hh:mm），日期本身要合法。不合格返回 null。
+export function toInstant(value) {
+  if (typeof value !== 'string') return null;
+  const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  // 显式判断 Date 有效，再按日期往返校验（#111 审查 NMP111-P2-04：原来拿年份当真假，0001-01-01 换成 UTC 落到公元 0 年被误判）。
+  if (d) { const t = new Date(`${value}T00:00:00+08:00`); return !Number.isNaN(t.getTime()) && new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) === value ? t.toISOString() : null; }
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const t = new Date(value);
+  if (Number.isNaN(t.getTime())) return null;
+  // 日期部分要和写的一致（防 2026-02-30 这类被顺延）：按它自己的时区换回来比。
+  const off = value.endsWith('Z') ? 0 : (value.slice(-6, -5) === '-' ? -1 : 1) * (Number(value.slice(-5, -3)) * 60 + Number(value.slice(-2)));
+  return new Date(t.getTime() + off * 60000).toISOString().slice(0, 10) === value.slice(0, 10) ? t.toISOString() : null;
 }
 
 // §6.2 需求树父级汇总：先去掉「不做」的子项，再按剩下的判断；只用于展示，不写库。
@@ -54,7 +76,20 @@ export function rollupLabel(children) {
 
 export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${prefix}-${randomBytes(6).toString('hex')}` } = {}) {
   const stamp = () => new Date(now()).toISOString();
-  const tx = fn => { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
+  // 可嵌套：外层开事务，里层用保存点。门 B 入库把整批放在一个外层事务里（失败整批不留），单条建不成只退回那一条的保存点。
+  // depth 只在这里加减一次：fn 出错和提交本身出错各走各的回滚，不会重复递减（#117 审查 NMP117-P2-01）。
+  let depth = 0;
+  const tx = fn => {
+    const sp = depth ? `pm_sp${depth}` : null;
+    const undo = () => { try { db.exec(sp ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK'); } catch { /* 原错误更要紧 */ } };
+    db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
+    depth++;
+    let r;
+    try { r = fn(); } catch (e) { depth--; undo(); throw e; }
+    depth--;
+    try { db.exec(sp ? `RELEASE ${sp}` : 'COMMIT'); } catch (e) { undo(); throw e; }
+    return r;
+  };
 
   const row = (type, id) => decodeRow(type, db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE id=?`).get(id));
   const must = (type, id) => { const r = row(type, id); if (!r) throw fail(404, `没有这个${type}：${id}`); return r; };
@@ -71,9 +106,11 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   function event(e) {
     if (!EVENT_TYPES.includes(e.type)) throw fail(422, `没有这类事件：${e.type}`);
     const id = newId('evt'), at = stamp();
+    const occurred = e.occurredAt == null ? at : toInstant(e.occurredAt);
+    if (!occurred) throw fail(422, `事件发生时间不合法：${e.occurredAt}（写 YYYY-MM-DD，或带时区的 ISO 时间）`);
     db.prepare('INSERT INTO pm_events (id,project_id,type,target_type,target_id,field,before,after,summary,occurred_at,recorded_at,confirmed_by,submission_item_id,corrects_event_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(id, e.projectId, e.type, e.targetType ?? null, e.targetId ?? null, e.field ?? null, e.before === undefined ? null : JSON.stringify(e.before), e.after === undefined ? null : JSON.stringify(e.after),
-        e.summary ?? null, e.occurredAt ?? at, at, e.by ?? null, e.itemId ?? null, e.corrects ?? null);
+        e.summary ?? null, occurred, at, e.by ?? null, e.itemId ?? null, e.corrects ?? null);
     return id;
   }
 
@@ -230,7 +267,12 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
   // ---------- 来源与外部权威字段（§3，v13 两种处理） ----------
   function addSource(projectId, { kind, locator, fields = [], staleDays = null }) {
     must('project', projectId);
-    if (!filled(kind) || !locator || typeof locator !== 'object') throw fail(422, '来源要写类型和定位');
+    if (!filled(kind) || !locator || typeof locator !== 'object' || Array.isArray(locator) || !Object.keys(locator).length) throw fail(422, '来源要写类型和定位');
+    // 写入时就按来源定位白名单和值格式收，不只靠读出时过滤（#111 审查 NMP111-P1-03）。
+    const extra = Object.keys(locator).filter(k => !SOURCE_LOCATOR_KEYS.includes(k));
+    if (extra.length) throw fail(422, `来源定位只能写 ${SOURCE_LOCATOR_KEYS.join('、')}，不收 ${extra.join('、')}`);
+    const bad = Object.entries(locator).map(([k, v]) => [k, locatorValueError(k, v)]).filter(([, e]) => e);
+    if (bad.length) throw fail(422, `来源定位的值格式不对：${bad.map(([k, e]) => `${k} 要是${e}`).join('；')}`);
     const id = newId('src'), at = stamp();
     db.prepare('INSERT INTO pm_sources (id,project_id,kind,locator,fields,stale_days,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run(id, projectId, kind, JSON.stringify(locator), JSON.stringify(fields), staleDays, at, at);
     return id;
@@ -623,25 +665,104 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     for (const r of all) { const k = r.parent_id ?? ''; byParent.set(k, [...(byParent.get(k) || []), r]); }
     const build = r => {
       const kids = (byParent.get(r.id) || []).map(build);
-      if (!kids.length && r.level !== '模块') return { ...r, leaf: true, dev_status: fieldView('requirement', r.id, 'dev_status'), launch_date: fieldView('requirement', r.id, 'launch_date') };
+      if (!kids.length && r.level !== '模块') return { ...r, leaf: true, assurance: assurance('requirement', r.id), dev_status: fieldView('requirement', r.id, 'dev_status'), launch_date: fieldView('requirement', r.id, 'launch_date') };
       const leaves = []; const walk = n => (n.leaf ? leaves.push(n) : n.children.forEach(walk)); kids.forEach(walk);
-      const flat = leaves.map(l => ({ scope_status: l.scope_status, dev_status: l.dev_status.value ?? l.dev_status.ruling?.value ?? null }));
-      const counts = {}; for (const l of flat) if (l.scope_status !== '不做') counts[l.dev_status ?? '未排期'] = (counts[l.dev_status ?? '未排期'] || 0) + 1;
+      // 冲突中又没裁定的叶子没有单一值：不当成「未排期」算进汇总，单独计数；剩下的全是冲突时标「待裁定」（#111 审查 NMP111-P2-01）。
+      const flat = leaves.map(l => ({ scope_status: l.scope_status, dev_status: l.dev_status.value ?? l.dev_status.ruling?.value ?? null, conflict: !!l.dev_status.conflict && !l.dev_status.ruling }));
+      const counts = {}; for (const l of flat) if (l.scope_status !== '不做') { const k = l.conflict ? '冲突中' : l.dev_status ?? '未排期'; counts[k] = (counts[k] || 0) + 1; }
+      const conflicts = flat.filter(l => l.conflict && l.scope_status !== '不做').length;
+      // 还有没裁定的冲突时标签一律「待裁定」，已定部分的汇总另给 settledLabel（#111 审查 NMP111-P2-03：原来只要有一个已定叶子，
+      // 冲突叶子就被排除在外，A 已上线、B 冲突会标「已上线」，像是全部上线了）。
+      const settledLabel = rollupLabel(flat.filter(l => !l.conflict || l.scope_status === '不做'));
+      const label = conflicts ? '待裁定' : settledLabel;
       const { dev_status, launch_date, delivery, acceptance, ...rest } = r;
-      return { ...rest, leaf: false, children: kids, rollup: { label: rollupLabel(flat), counts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
+      return { ...rest, leaf: false, assurance: assurance('requirement', r.id), children: kids, rollup: { label, ...(conflicts && { settledLabel }), counts, conflicts, paused: flat.filter(l => l.scope_status === '暂缓').length } };
     };
     return (byParent.get('') || []).map(build);
   }
 
   function project(id) {
     const p = must('project', id);
-    const list = (type, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(id).map(r => decodeRow(type, r));
+    // 每条带 assurance（对象本身证据的档位，§6.3：没有证据的「已确认」降为「待验证」），页面据此标「待验证」。
+    const list = (type, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(id).map(r => ({ ...decodeRow(type, r), assurance: assurance(type, r.id) }));
     return { ...p, phases: list('phase', 'seq, id'), milestones: list('milestone', 'plan_date, id'), requirements: requirementTree(id), tasks: list('task'),
       metrics: list('metric', 'code, id'), metricChecks: list('metric_check'),
       decisions: list('decision'), pendingDecisions: list('decision').filter(d => d.status === '待决策'), risks: list('risk') };
   }
   const projects = () => db.prepare('SELECT * FROM pm_projects ORDER BY created_at, id').all().map(r => decodeRow('project', r));
   const metricVersions = metricId => db.prepare('SELECT * FROM pm_metric_versions WHERE metric_id=? ORDER BY version_no').all(metricId).map(v => ({ ...v, content: parse(v.content) }));
+
+  // ---------- 给智能体的视图（#106，规划 §6.5「字段级读取」、§6.6 快照） ----------
+  // 证据只给来源、定位、链接、档位和时间，不给摘录原文。
+  // 定位按来源的白名单再滤一遍（写入时已拦，读出时不只靠写入时的校验）。
+  // 只留白名单里、格式合格的键，天然是文字的 heading 不给（#111 审查 NMP111-P1-03）。
+  const cleanLocator = (source, loc, keys = locatorKeys(source)) => Object.fromEntries(Object.entries(loc || {}).filter(([k, v]) => keys.includes(k) && !LOCATOR_AGENT_HIDDEN.includes(k) && !locatorValueError(k, v)));
+  const evidenceRef = e => e && { id: e.id, sourceSystem: e.source_system, locator: cleanLocator(e.source_system, parse(e.locator)), url: isHttpUrl(e.url) ? e.url : null, tier: e.tier, occurredAt: e.occurred_at };
+  const evidenceById = id => (id ? evidenceRef(db.prepare('SELECT * FROM pm_evidence WHERE id=?').get(id)) : null);
+  const eventEvidence = eventId => db.prepare("SELECT e.* FROM pm_evidence e JOIN pm_evidence_links l ON l.evidence_id=e.id WHERE l.target_type='event' AND l.target_id=? AND l.field=''").all(eventId).map(evidenceRef);
+  // 一个对象给智能体的样子：除 project_id、时间戳外的列原样给；登记了外部来源的字段换成 fieldView（冲突中不给单一值）；
+  // tiers 给每个有值字段的档位（没有支撑当前值的证据就是「待验证」）。
+  function agentRow(type, r) {
+    const { project_id, created_at, updated_at, ...rest } = r;
+    const out = { ...rest }, tiers = {};
+    for (const [field, f] of Object.entries(typeOf(type).fields)) {
+      if (f.who === 'system') continue;
+      if (external(type, r.id, field)) { const v = fieldView(type, r.id, field); out[field] = { ...v, externalEvidence: evidenceById(v.externalEvidenceId), ...(v.conflict && { conflict: { ...v.conflict, evidence: evidenceById(v.conflict.evidenceId) } }) }; }
+      // 冲突中的字段不给单一档位：两边各给各的，并写明冲突中（NMP111-P2-01）。
+      const x = external(type, r.id, field);
+      if (x && x.conflict_state !== '无') tiers[field] = { state: x.conflict_state, external: assurance(type, r.id, field), conflict: evidenceById(x.conflict_evidence_id)?.tier ?? '未知' };
+      else if (r[field] != null || x) tiers[field] = assurance(type, r.id, field);
+    }
+    return { ...out, tiers };
+  }
+  const listOf = (type, projectId, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(projectId).map(r => agentRow(type, decodeRow(type, r)));
+  function agentTree(projectId) {
+    const byId = new Map(listOf('requirement', projectId).map(r => [r.id, r]));
+    const attach = nodes => nodes.map(n => {
+      const r = byId.get(n.id);
+      return n.leaf ? { ...r, leaf: true } : { ...Object.fromEntries(Object.entries(r).filter(([k]) => !['dev_status', 'launch_date', 'delivery', 'acceptance'].includes(k))), tiers: Object.fromEntries(Object.entries(r.tiers).filter(([k]) => !['dev_status', 'launch_date', 'delivery', 'acceptance'].includes(k))), leaf: false, rollup: n.rollup, children: attach(n.children) };
+    });
+    return attach(requirementTree(projectId));
+  }
+  const conflictsOf = projectId => db.prepare("SELECT x.* FROM pm_external_fields x JOIN pm_sources s ON s.id=x.source_id WHERE s.project_id=? AND x.conflict_state<>'无' ORDER BY x.target_type, x.target_id, x.field").all(projectId)
+    .map(x => { const v = fieldView(x.target_type, x.target_id, x.field); return { type: x.target_type, id: x.target_id, label: label(x.target_type, row(x.target_type, x.target_id)), field: x.field, external: v.external, conflict: { state: v.conflict.state, claimed: v.conflict.claimed, evidence: evidenceById(v.conflict.evidenceId) }, ruling: v.ruling }; });
+  const sourcesOf = projectId => db.prepare('SELECT * FROM pm_sources WHERE project_id=? ORDER BY created_at, id').all(projectId).map(src => ({ id: src.id, kind: src.kind, locator: cleanLocator(null, parse(src.locator), SOURCE_LOCATOR_KEYS), fields: parse(src.fields), lastSyncAt: src.last_sync_at }));
+  // 筛选、排序、条数都在 SQL 里做（事件只追加，不全量读）：取发生时间最晚的 limit 条，再按时间正序返回。since 先换成 UTC。
+  function agentEvents(projectId, { since, targetType, targetId, limit = 50 } = {}) {
+    const from = since == null ? null : toInstant(since);
+    if (since != null && !from) throw fail(400, 'since 要是合法的 YYYY-MM-DD，或带时区的 ISO 时间');
+    const where = ['project_id=?', ...(targetType ? ['target_type=?', 'target_id=?'] : []), ...(from ? ['occurred_at>=?'] : [])];
+    const rows = db.prepare(`SELECT * FROM pm_events WHERE ${where.join(' AND ')} ORDER BY occurred_at DESC, recorded_at DESC, id DESC LIMIT ?`).all(projectId, ...(targetType ? [targetType, targetId] : []), ...(from ? [from] : []), limit).reverse();
+    const corrected = new Set(rows.length ? db.prepare(`SELECT corrects_event_id FROM pm_events WHERE corrects_event_id IN (${rows.map(() => '?').join(',')})`).all(...rows.map(e => e.id)).map(r => r.corrects_event_id) : []);
+    return rows.map(({ project_id, ...e }) => ({ ...e, before: parse(e.before), after: parse(e.after), corrected: corrected.has(e.id), evidence: eventEvidence(e.id) }));
+  }
+  // 项目快照（§6.6）：智能体出项目内容一律先取这一份；冲突字段给两边和裁定，不给单一值；每个字段带档位。
+  function snapshot(projectId) {
+    const p = decodeRow('project', must('project', projectId));
+    const phase = p.phase_id ? row('phase', p.phase_id) : null;
+    const decisions = listOf('decision', projectId);
+    return {
+      readAt: stamp(), dataAsOf: p.data_as_of, sources: sourcesOf(projectId),
+      project: { ...agentRow('project', p), phase: phase && { id: phase.id, name: phase.name, status: phase.status } },
+      phases: listOf('phase', projectId, 'seq, id'), milestones: listOf('milestone', projectId, 'plan_date, id'),
+      requirements: agentTree(projectId), tasks: listOf('task', projectId),
+      // 指标带全部口径版本：对账引用的是哪一版、那一版的定义和变更原因都查得到（NMP111-P1-02）。
+      metrics: listOf('metric', projectId, 'code, id').map(m => ({ ...m, versions: metricVersions(m.id).map(({ metric_id, created_at, ...v }) => v) })), metricChecks: listOf('metric_check', projectId),
+      decisions, pendingDecisions: decisions.filter(d => d.status === '待决策'), risks: listOf('risk', projectId),
+      conflicts: conflictsOf(projectId),
+      pendingSubmissions: db.prepare("SELECT COUNT(*) AS n FROM pm_submissions WHERE project_id=? AND state='pending'").get(projectId).n,
+      recentEvents: agentEvents(projectId, { limit: 20 }),
+    };
+  }
+  const projectSummaries = () => projects().map(p => {
+    const phase = p.phase_id ? row('phase', p.phase_id) : null;
+    const count = sql => db.prepare(sql).get(p.id).n;
+    return { id: p.id, name: p.name, kind: p.kind, status: p.status, health: p.health, phase: phase && { id: phase.id, name: phase.name }, dataAsOf: p.data_as_of, version: p.version,
+      pendingDecisions: count("SELECT COUNT(*) AS n FROM pm_decisions WHERE project_id=? AND status='待决策'"),
+      openRisks: count("SELECT COUNT(*) AS n FROM pm_risks WHERE project_id=? AND (status IS NULL OR status<>'已解除')"),
+      conflicts: conflictsOf(p.id).length,
+      pendingSubmissions: count("SELECT COUNT(*) AS n FROM pm_submissions WHERE project_id=? AND state='pending'") };
+  });
 
   // 常浩在页面核实一条证据：档位升为「已确认」，记核实人和时间（§6.3）。
   const verifyEvidence = (...a) => tx(() => verify(...a));
@@ -724,7 +845,29 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     addEvidence: (projectId, ev) => tx(() => addEvidence(projectId, ev)),
     // 页面与迁移直接建对象：只接 by、occurredAt 和实际证据，其余参数一概不认。
     createDirect: (type, projectId, values, { by, occurredAt, evidence } = {}) => tx(() => insert(type, projectId, values, { by, occurredAt, evidence })),
+    // 迁移回填历史事件（门 B）：事件本身和它的证据在同一事务里写；不改任何对象。
+    addEvent: (projectId, { type, summary, occurredAt, targetType, targetId, by, evidence = [] }) => tx(() => {
+      must('project', projectId);
+      // 事件挂的对象必须属于同一项目（#117 审查 NMP117-P2-02）。
+      if (targetType && projectOf(targetType, targetId) !== projectId) throw fail(422, `事件挂的${targetType}不属于这个项目`);
+      const eventId = event({ projectId, type, summary, occurredAt, targetType, targetId, by });
+      linkAll(attach(projectId, evidence, 'event', eventId, null), eventId);
+      return eventId;
+    }),
+    // 给已有对象补挂证据（门 B：别的来源里和飞书对上的同一条需求，证据挂到飞书那条上，不重复建；#117 审查 NMP117-P1-01）。
+    // 证据挂到对象本身，另记一条「证据」事件挂同一批证据；每条证据都是新记录，几个来源互不覆盖。
+    attachEvidence: (type, id, evidence, { by, summary, occurredAt } = {}) => tx(() => {
+      const pid = projectOf(type, id);
+      if (!Array.isArray(evidence) || !evidence.length) throw fail(422, '要附至少一条证据');
+      const eventId = event({ projectId: pid, type: '证据', targetType: type, targetId: id, summary, occurredAt, by });
+      linkAll(attach(pid, evidence, type, id, ''), eventId);
+      return eventId;
+    }),
+    transaction: fn => tx(fn),
+    // 页面「出处」：挂在这个对象（或事件）上的全部证据，含摘录（只给同源页面，智能体视图不走这里）。
+    evidenceOf: (type, id) => db.prepare('SELECT DISTINCT evidence_id FROM pm_evidence_links WHERE target_type=? AND target_id=? ORDER BY evidence_id').all(type, id).map(l => evidenceFull(l.evidence_id)),
     addSource, registerExternal, syncExternal, raiseConflict: (...a) => tx(() => raiseConflict(...a)), settleConflict, previewAction, confirmAction,
     submit, submitOwner, submission, submissions, preview, confirm, reject, verifyEvidence,
+    snapshot, projectSummaries, agentEvents,
   };
 }

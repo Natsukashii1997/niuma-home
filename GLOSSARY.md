@@ -42,7 +42,7 @@
 | Voice | | `voice/` | `routes/workspace.mjs` | `voice.mjs` | 不存库（读外部快照文件） |
 | 项目 | 项目推进 | `projects/` | `routes/projects.mjs` | `projects.mjs` | 快照 `projects`；`project-state`、`local-project` |
 | 项目 | 营销战役 | `projects/`（视图在 `marketing/CampaignView.jsx`） | `routes/v3-marketing.mjs` | `campaigns.mjs` | `campaign`、`campaign-archive` |
-| 项目 | 项目状态中心（重构中，`#/pm`，门 C 才有页面） | 还没有 | `routes/pm.mjs`；智能体走 `routes/agent.mjs` | `pm-store.mjs`、`pm-model.mjs` | 表 `pm_*`（`db.mjs`） |
+| 项目 | 项目状态中心（试用中，`#/pm`，不进侧栏；入口切换前现有「项目」页照常） | `pm/` | `routes/pm.mjs`；智能体走 `routes/agent.mjs` | `pm-store.mjs`、`pm-model.mjs`；迁移入库 `pm-import.mjs` | 表 `pm_*`（`db.mjs`）；入库读 `<数据目录>/pm-import/迁移预览.json` |
 | 带教 | 带教答疑、培养路径 | `projects/`（`MentorPage`、`MentorPath*.jsx`） | `routes/mentor.mjs` | `mentor.mjs`、`mentor-path.mjs`、`mentor-plans.mjs` | 快照 `mentor`；`mentor-*` |
 | 品牌 | | `brand/` | `routes/brand.mjs` | `brand.mjs` | 快照 `brand` |
 | 业务 | | `business/` | `routes/workspace.mjs` | `revenue.mjs`、`business-charts.mjs` | 快照 `revenue`、`business-charts-v1` |

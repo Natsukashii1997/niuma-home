@@ -58,6 +58,12 @@ test('映射：模块 / 功能点 / 小需求按父记录分层；叶子带外�
   assert.equal(a.external, undefined, '有子项的不带叶子字段');
   assert.deepEqual(a.parentOwn, { 开发状态: '已上线', 实际上线日期: '2026-10-27', 上线验收: '未验收', 计划上线: null, 版本: 'V1.0' });
   assert.deepEqual(a.evidence.locator, { appToken: 'app', tableId: 'tblF', recordId: 'recA', revision: 299 });
+  // 常浩 2026-11-30 定的「基础版」叶子（#117 审查 NMP117-P1-02）：承接父级自带的开发状态、上线日期、上线验收，证据指向同一条飞书记录。
+  const base = get('飞书功能清单:tblF:recA:基础版');
+  assert.deepEqual(base.values, { level: '小需求', title: '学情分析（基础版）', source: '飞书功能清单 M1-01（父级自带的状态）', workstream: '大学辅导、国际课程', acceptance: '未验收' });
+  assert.deepEqual(base.refs, { parent: '飞书功能清单:tblF:recA', milestone: '飞书功能清单:tblF:版本:V1.0' });
+  assert.deepEqual(base.external, { dev_status: { raw: '已上线', value: '已上线' }, launch_date: { raw: '2026-10-27T00:00:00.000+08:00', value: '2026-10-27' } });
+  assert.deepEqual(base.evidence, a.evidence);
   const b = get('飞书功能清单:tblF:recB');
   assert.equal(b.values.level, '小需求');
   assert.equal(b.refs.parent, '飞书功能清单:tblF:recA');
@@ -249,7 +255,7 @@ test('NMP112-P2-02：逐来源列原始读取条数、映射出的条目、冲�
     conflicts: [{ about: '日期不一致', sides: [{ value: 'a', key: 'progress/2026-11-18.json#$.done[0]' }, { value: 'b', key: 'x' }] }], unknowns: [{ about: '项目成功标准', why: '来源缺失' }] };
   const md = renderReport(buildPreview([{ ...claude, sources: [...m.sources, ...claude.sources], items: [...m.items, ...claude.items], conflicts: [...m.conflicts, ...claude.conflicts], unknowns: [...m.unknowns, ...claude.unknowns], questions: m.questions, valueMaps: m.valueMaps }]), { generatedAt: 'x' });
   assert.match(md, /\| 来源 \| 读到的版本 \/ 截至 \| 读取 \| 原始读取 \| 映射出的条目（按对象） \| 冲突 \| 未知 \|/);
-  assert.match(md, /\| 飞书功能清单 \| 表版本 299 \| 完整 \| 4 \| 8：milestone 2、requirement 6 \| 0 \| 1 \|/);
+  assert.match(md, /\| 飞书功能清单 \| 表版本 299 \| 完整 \| 4 \| 9：milestone 2、requirement 7 \| 0 \| 1 \|/);
   assert.match(md, /\| 进度卡片（progress\/2026-11-18\.json） \| 11-18 \| 完整 \| 3 \| 1：event 1 \| 1 \| 0 \|/);
   assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 0 \| 1 \|/);
   assert.match(md, /〔飞书推进计划〕/);
