@@ -173,13 +173,13 @@ function attribution(sources) {
 // 前边界：取文本里以这次命中结尾的整段路径，它和 base 必须有一个是另一个按目录层级的尾段：
 // 文本只写了尾段（agumon/档案.md 对 /Users/…/agumon/档案.md）或只写文件名的算数；
 // old-sales/summary.md 对 sales/summary.md、/archive/progress/ 对 /root/sidebar/progress/、/archive/root/sidebar/progress/ 对 /root/sidebar/progress/ 都不算。
-// 中文描述可能紧贴在路径前面（来自agumon/x.md）：除了整段，只在「描述词 → ASCII 字母或数字」的交界处另试一次起点，截出的一段要带 /；
+// 中文描述可能紧贴在路径前面（来自agumon/x.md）：除了整段，只在「描述词 → ASCII 字母、数字或 /」的交界处另试一次起点；
 // old-agumon/x.md 没有这种交界照样不算，企微数字人docs/x.md、资料v2/档案.md 前面不是描述词，也不从目录名中间截断（#120）。
 // 汉字文件名前紧贴汉字描述（来自档案.md）分不开，只能按整段比，这种写法认不出。
 const PATH_CHAR = /[\p{L}\p{N}_.-]/u, NAME_CHAR = /[\p{L}\p{N}_-]/u, HAN = /\p{Script=Han}/u;
-// 这里只把明确的描述词当作紧贴路径的提示；这是启发式，表外写法（如「参考agumon/x.md」）认不出，需要时往表里加词。
-const PATH_DESCRIPTION_WORDS = ['来自', '出自', '引自', '见', '参见', '详见', '据', '根据', '说明', '对照', '比对', '按', '在'];
-const ASCII_LETTER_OR_DIGIT = /^[A-Za-z0-9]$/;
+// 不收单字词，避免和普通中文词的末字撞上（如「数据」「现在」）；表外写法（如「参考agumon/x.md」）认不出，需要时往表里加词。
+const PATH_DESCRIPTION_WORDS = ['来自', '出自', '引自', '参见', '详见', '根据', '说明', '对照', '比对'];
+const ASCII_LETTER_DIGIT_OR_SLASH = /^[A-Za-z0-9/]$/;
 const trimSlash = x => x.replace(/\/+$/, '');
 // short 是不是 long 按目录层级的尾段；绝对路径（/ 开头）只能和自己相等。
 const tailOf = (long, short) => long === short || (!short.startsWith('/') && long.endsWith(short) && long[long.length - short.length - 1] === '/');
@@ -192,10 +192,10 @@ function hit(text, mark, base) {
     let start = i;
     while (start > 0 && (PATH_CHAR.test(text[start - 1]) || text[start - 1] === '/')) start--;
     for (let k = start; k <= i; k++) {
-      if (k > start && !(HAN.test(text[k - 1]) && ASCII_LETTER_OR_DIGIT.test(text[k])
+      if (k > start && !(HAN.test(text[k - 1]) && ASCII_LETTER_DIGIT_OR_SLASH.test(text[k])
         && PATH_DESCRIPTION_WORDS.some(word => text.slice(start, k).endsWith(word)))) continue;
       const token = trimSlash(text.slice(k, end));
-      if (token && (k === start || token.includes('/')) && (tailOf(whole, token) || tailOf(token, whole))) return true;
+      if (token && (tailOf(whole, token) || tailOf(token, whole))) return true;
     }
   }
   return false;

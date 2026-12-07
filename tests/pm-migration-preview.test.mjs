@@ -360,8 +360,27 @@ test('#115 NMP115-P2-01（第 2 轮）：中文描述紧贴路径前后也能认
   assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 1 \| 0 \|/);
   // ASCII 文件名后面紧贴汉字也算边界
   const ascii = renderReport(buildPreview([{ project: '试', sources: [{ name: '档案', path: '/Users/a/agumon/x.md', version: 'v', read: '完整' }],
-    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak'), note('新增描述词', '见agumon/x.md')], unknowns: [] }]), { generatedAt: 'x' });
-  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 2 \| 0 \|/, '「见」后紧贴路径也能识别来源');
+    items: [], conflicts: [note('后面紧贴', '说明agumon/x.md第26行'), note('扩展名后缀', '来自agumon/x.md.bak'), note('新增描述词', '参见agumon/x.md')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(ascii, /\| 档案 \| v \| 完整 \| — \| 0 \| 2 \| 0 \|/, '「参见」后紧贴路径也能识别来源');
+});
+
+test('#115：单字描述词不从「数据」「现在」的末字截出来源路径', () => {
+  const sources = [{ name: '文档来源', path: '/root/docs/x.md', version: 'v', read: '完整' }];
+  const conflicts = ['数据docs/x.md', '现在docs/x.md'].map((key, i) => ({ about: `反例${i + 1}`, sides: [{ value: '甲', key }, { value: '乙', key: '无' }] }));
+  const md = renderReport(buildPreview([{ project: '试', sources, items: [], conflicts, unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(md, /\| 文档来源 \| v \| 完整 \| — \| 0 \| 0 \| 0 \|/);
+  assert.match(md, /\| （跨来源或没写来源） \| — \| — \| — \| 0 \| 2 \| 0 \|/);
+});
+
+test('#115：描述词后紧贴绝对路径或单独文件名都能归到来源', () => {
+  const conflict = key => ({ about: '路径提示', sides: [{ value: '甲', key }, { value: '乙', key: '无' }] });
+  const absolute = renderReport(buildPreview([{ project: '试', sources: [{ name: '绝对路径来源', path: '/Users/a/agumon/x.md', version: 'v1', read: '完整' }],
+    items: [], conflicts: [conflict('来自/Users/a/agumon/x.md')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(absolute, /\| 绝对路径来源 \| v1 \| 完整 \| — \| 0 \| 1 \| 0 \|/);
+  const filename = renderReport(buildPreview([{ project: '试', sources: [{ name: '文件名来源', path: '/root/x.md', version: 'v2', read: '完整' }],
+    items: [], conflicts: [conflict('来自x.md')], unknowns: [] }]), { generatedAt: 'x' });
+  assert.match(filename, /\| 文件名来源 \| v2 \| 完整 \| — \| 0 \| 1 \| 0 \|/);
+  assert.doesNotMatch(filename, /跨来源或没写来源/);
 });
 
 const migrationReportWithConflict = (name, path, about) => renderReport(buildPreview([{ project: '试',
