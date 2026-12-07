@@ -126,13 +126,18 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
     }
   }
   // 每一页（包括第一页补扫）都校验，缺字段不能解释成空结果或末页。
-  async function readPage(path, size, auth, page) {
+  async function readPage(path, size, auth, page, expectedTotal) {
     const d = await api(`${path}${path.includes('?') ? '&' : '?'}page=${page}&${size}`, auth);
     const limit = Number(size.split('=')[1]);
     if (!d || !Array.isArray(d.items) || !Number.isSafeInteger(d.total) || d.total < 0 ||
         !Number.isSafeInteger(d.total_page) || (d.total_page !== Math.ceil(d.total / limit) && !(d.total === 0 && d.total_page === 1)) ||
-        (d.page !== undefined && d.page !== page) || (d.size !== undefined && d.size !== limit) ||
-        page > Math.max(1, d.total_page) || d.items.length !== Math.min(limit, Math.max(0, d.total - (page - 1) * limit)))
+        (d.page !== undefined && d.page !== page) || (d.size !== undefined && d.size !== limit))
+      throw fail(502, 'LUMIST_INVALID_PAGE', '会话存档分页响应不完整或页码、总数不一致，本次不能记为完整拉取');
+    if (expectedTotal !== undefined && d.total !== expectedTotal) {
+      const listChanged = path.includes('/conversation/list');
+      throw fail(502, listChanged ? 'LUMIST_LIST_CHANGED' : 'LUMIST_INVALID_PAGE', '会话存档翻页期间总数变化，请重新拉取');
+    }
+    if (page > Math.max(1, d.total_page) || d.items.length !== Math.min(limit, Math.max(0, d.total - (page - 1) * limit)))
       throw fail(502, 'LUMIST_INVALID_PAGE', '会话存档分页响应不完整或页码、总数不一致，本次不能记为完整拉取');
     return d;
   }
@@ -140,11 +145,7 @@ export function createInternalVoice(db, { fetchImpl = fetch, token = keychainTok
   async function pages(path, size, auth, each) {
     let total;
     for (let page = 1; ; page++) {
-      const d = await readPage(path, size, auth, page);
-      if (total !== undefined && d.total !== total) {
-        const listChanged = path.includes('/conversation/list');
-        throw fail(502, listChanged ? 'LUMIST_LIST_CHANGED' : 'LUMIST_INVALID_PAGE', '会话存档翻页期间总数变化，请重新拉取');
-      }
+      const d = await readPage(path, size, auth, page, total);
       total = d.total;
       if (each(d.items) === false || page >= d.total_page) return;
     }

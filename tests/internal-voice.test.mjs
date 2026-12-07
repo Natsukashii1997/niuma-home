@@ -731,13 +731,14 @@ test('#55-4 第一遍翻完后上游补进超过一页的新会话：补扫要�
 
 function changingListApi(alwaysChange) {
   const conversations = Array.from({ length: 100 }, (_, i) => ({ id: `c${i}`, external_userid: `w${i}`, external_name: `会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' }));
-  let changes = 0;
+  let changes = 0, requests = 0;
   const page = (items, q, key = 'size') => { const n = Number(q.get(key) || 100), p = Number(q.get('page') || 1); return { items: items.slice((p - 1) * n, p * n), total: items.length, total_page: Math.max(1, Math.ceil(items.length / n)) }; };
   const fetchImpl = async url => {
     const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
     if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], q, 'limit'));
     if (u.pathname.endsWith('/room/conversation/list')) return ok(page([], q));
     if (u.pathname.endsWith('/customer/conversation/list')) {
+      requests++;
       const data = page(conversations, q);
       if (q.get('page') === '1' && (alwaysChange || changes === 0)) {
         changes++;
@@ -748,7 +749,7 @@ function changingListApi(alwaysChange) {
     if (u.pathname === '/api/chats/by/conversation/message/list') return ok(page([{ msg_id: `${q.get('conversation_id')}-m`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }], q));
     return { status: 404, json: async () => ({}) };
   };
-  return { fetchImpl };
+  return { fetchImpl, getRequests: () => requests };
 }
 
 test('会话列表翻页时总数变化：整遍重来并收进新会话', async t => {
@@ -759,11 +760,35 @@ test('会话列表翻页时总数变化：整遍重来并收进新会话', async
 });
 
 test('会话列表每遍总数都变化：重试耗尽后记 partial 和 listsUnstable', async t => {
-  const db = database(t), voice = voiceFor(db, changingListApi(true));
+  const api = changingListApi(true), db = database(t), voice = voiceFor(db, api);
   await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
   const run = voice.status().runs[0];
   assert.equal(run.state, 'partial', JSON.stringify(run));
   assert.ok(run.stats.listsUnstable >= 1, JSON.stringify(run.stats));
+  // 首遍时列表正好 100 条，读 1 页就结束（1 次）；此后每遍读完第 1 页上游就加一条，第 2 页总数对不上（每遍 2 次）。
+  // 第 6 次变化超过重来上限后停止，故共 1 + 6 × 2 = 13 次。
+  assert.equal(api.getRequests(), 13);
+});
+
+test('会话列表翻页期间缩容：页数变化先触发整遍重来', async t => {
+  let total = 101, pageTwoRequests = 0;
+  const fetchImpl = async url => {
+    const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
+    const page = (all, key = 'size') => { const size = Number(q.get(key) || 100), p = Number(q.get('page') || 1); return { items: all.slice((p - 1) * size, p * size), total: all.length, total_page: Math.max(1, Math.ceil(all.length / size)) }; };
+    if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], 'limit'));
+    if (u.pathname.endsWith('/room/conversation/list')) return ok(page([]));
+    if (u.pathname.endsWith('/customer/conversation/list')) {
+      if (q.get('page') === '2') { pageTwoRequests++; total = 100; return ok({ items: [], total, total_page: 1 }); }
+      return ok(page(Array.from({ length: total }, (_, i) => ({ id: `c${i}`, external_userid: `w${i}`, external_name: `会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' }))));
+    }
+    if (u.pathname === '/api/chats/by/conversation/message/list') return ok(page([{ msg_id: `${q.get('conversation_id')}-m`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }]));
+    return { status: 404, json: async () => ({}) };
+  };
+  const db = database(t), voice = voiceFor(db, { fetchImpl });
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  assert.equal(voice.status().runs[0].state, 'done');
+  assert.equal(voice.status().runs[0].stats.singles, 100);
+  assert.equal(pageTwoRequests, 1);
 });
 
 test('#55-4 每一轮补扫都冒出新会话、到上限仍不稳定：不能记 done，记 partial 并说明会话列表在变化', async t => {

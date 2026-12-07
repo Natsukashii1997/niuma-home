@@ -7,8 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { VOICE_SCHEMA } from '../server/db.mjs';
 
 const ymd = (daysAgo, sep = '-') => {
-  const d = new Date(); d.setDate(d.getDate() - daysAgo);
-  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join(sep);
+  const d = new Date(Date.now() + 8 * 60 * 60 * 1000); d.setUTCHours(12, 0, 0, 0); d.setUTCDate(d.getUTCDate() - daysAgo);
+  return [d.getUTCFullYear(), String(d.getUTCMonth() + 1).padStart(2, '0'), String(d.getUTCDate()).padStart(2, '0')].join(sep);
 };
 // 巡检脚本读 launchd 配置用 /usr/libexec/PlistBuddy、算昨天用 BSD 的 date -v，只在 macOS 上能跑；CI 是 Linux，跳过。
 const macOnly = { skip: process.platform !== 'darwin' && '依赖 macOS 的 PlistBuddy 和 BSD date' };
@@ -66,7 +66,7 @@ test('内部原声巡检补查月度拉取、历史缺口和卡住运行：各�
   assert.match(good.stdout, /没有卡住的运行/);
   const bad = scenario(t, { ...base, voiceMonthly: '', voiceGaps: '4|2026-10-01 至 2026-10-07（weekly）\n2026-09-01 至 2026-09-30（monthly）', voiceStuck: '2' });
   assert.match(bad.log, /上个月月度拉取还没完整成功/);
-  assert.match(bad.log, /有 4 个已记录的周 \/ 月窗口一直没成功/);
+  assert.match(bad.log, /有 4 个已记录的周 \/ 月窗口跑过但没成功、也不在补拉中/);
   assert.match(bad.log, /超过 6 小时仍未结束/);
 });
 
@@ -116,7 +116,7 @@ function realSqliteScenario(t, inserts) {
     return result.stdout.trim();
   };
   sqlite(main, "CREATE TABLE settings(key TEXT,value TEXT); INSERT INTO settings VALUES('internal_voice_auto','1');");
-  sqlite(voice, `${VOICE_SCHEMA} INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('monthly',date('now','localtime','start of month','-1 month'),date('now','localtime','start of month','-1 day'),'done','now'); ${inserts}`);
+  sqlite(voice, `${VOICE_SCHEMA} INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('monthly',date('now','+8 hours','start of month','-1 month'),date('now','+8 hours','start of month','-1 day'),'done','now'); ${inserts}`);
   put('home/Library/LaunchAgents/cn.niuma-home.server.plist', `<plist><dict><key>EnvironmentVariables</key><dict><key>WORKDESK_DATA_DIR</key><string>${path.join(root, 'data')}</string></dict></dict></plist>`);
   const result = spawnSync('/bin/bash', [path.join(root, 'repo/scripts/health-check.sh')], { encoding: 'utf8', env: { ...process.env, HOME: path.join(root, 'home'), NIUMA_BASE: path.join(root, 'base'), NIUMA_LABEL: 'cn.niuma-home.server', PATH: `${path.join(root, 'bin')}:/usr/bin:/bin` } });
   const log = fs.readdirSync(path.join(root, 'base/evidence/health')).filter(name => name.endsWith('.log')).map(name => fs.readFileSync(path.join(root, 'base/evidence/health', name), 'utf8')).join('');
@@ -125,8 +125,8 @@ function realSqliteScenario(t, inserts) {
 
 test('真实 sqlite3 按上一周范围检查 done，忽略更早和失败记录', macOnly, t => {
   // 预期区间在 JS 里独立算（不借用脚本的 SQL 写法），周一为一周开始；周一、周二宽限，周三到周日检查。
-  const day = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-'); };
-  const sinceMonday = (new Date().getDay() + 6) % 7, eligible = sinceMonday >= 2;
+  const day = n => { const d = new Date(Date.now() + 8 * 60 * 60 * 1000); d.setUTCHours(12, 0, 0, 0); d.setUTCDate(d.getUTCDate() + n); return [d.getUTCFullYear(), String(d.getUTCMonth() + 1).padStart(2, '0'), String(d.getUTCDate()).padStart(2, '0')].join('-'); };
+  const sinceMonday = (new Date(Date.now() + 8 * 60 * 60 * 1000).getUTCDay() + 6) % 7, eligible = sinceMonday >= 2;
   const week = back => [day(-sinceMonday - 7 * back), day(-sinceMonday - 7 * back + 6)];
   const [lastMonday, lastSunday] = week(1);
   const row = (state, back = 1) => `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','${week(back)[0]}','${week(back)[1]}','${state}','now');`;
@@ -143,13 +143,22 @@ test('真实 sqlite3 按上一周范围检查 done，忽略更早和失败记录
   assert.equal(doneAndOldFailure.status, 0, doneAndOldFailure.stdout + doneAndOldFailure.stderr);
 });
 
+test('真实 sqlite3 历史窗口把 running 算作处理中，不报缺口', macOnly, t => {
+  const running = realSqliteScenario(t, `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now'),('weekly','2026-10-01','2026-10-07','running','now');`);
+  assert.equal(running.status, 0, running.stdout + running.stderr);
+  assert.match(running.stdout, /没有已记录的失败窗口/);
+  const failed = realSqliteScenario(t, `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now');`);
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+  assert.match(failed.stdout, /有 1 个已记录的周 \/ 月窗口/);
+});
+
 test('巡检「上一周」的日期表达式：一周七天每天算出的都是上周一至上周日', macOnly, () => {
-  // 从脚本里取出真正用的表达式，把 'now','localtime' 换成固定日期逐天核对，不依赖今天是星期几。
+  // 从脚本里取出真正用的 UTC+8 表达式，把当前时刻换成固定日期逐天核对。
   const script = fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url), 'utf8');
-  const from = script.match(/range_from=(date\('now','localtime'[^)]*\))/)[1], to = script.match(/AND range_to=(date\('now','localtime','-6 days'[^)]*\))/)[1];
+  const from = script.match(/range_from=(date\('now','\+8 hours'[^)]*\))/)[1], to = script.match(/AND range_to=(date\('now','\+8 hours','-6 days'[^)]*\))/)[1];
   for (const [today, monday, sunday] of [['2026-11-30', '2026-11-23', '2026-11-29'], ['2026-12-01', '2026-11-23', '2026-11-29'], ['2026-12-02', '2026-11-23', '2026-11-29'],
     ['2026-12-03', '2026-11-23', '2026-11-29'], ['2026-12-04', '2026-11-23', '2026-11-29'], ['2026-12-05', '2026-11-23', '2026-11-29'], ['2026-12-06', '2026-11-23', '2026-11-29'], ['2026-12-07', '2026-11-30', '2026-12-06']]) {
-    const sql = `SELECT ${from.replace("'now','localtime'", `'${today}'`)} || '|' || ${to.replace("'now','localtime'", `'${today}'`)};`;
+    const sql = `SELECT ${from.replace("'now','+8 hours'", `'${today}'`)} || '|' || ${to.replace("'now','+8 hours'", `'${today}'`)};`;
     assert.equal(spawnSync('/usr/bin/sqlite3', [':memory:', sql], { encoding: 'utf8' }).stdout.trim(), `${monday}|${sunday}`, today);
   }
 });

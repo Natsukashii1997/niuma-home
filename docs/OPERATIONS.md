@@ -87,7 +87,7 @@
 ## 内部原声拉取（#49）
 
 - token：macOS 钥匙串 `niuma-home.lumist` / `lumist-pat`（会话存档 PAT，`lst_` 开头）。换 token：`security add-generic-password -U -s niuma-home.lumist -a lumist-pat -w`（回车后按提示输入，不写在命令行里），再用 `security find-generic-password -s niuma-home.lumist -a lumist-pat -w | head -c 8` 核对前缀。token 不进仓库、日志和页面。
-- 自动拉取：设置 `internal_voice_auto` 走预览 → 确认 → 回读改成 `1`；每日巡检会查：最近 8 天有没有成功的每周拉取；每月 3 号起上个月整月有没有成功；8 天前结束的周 / 月窗口有没有一直没成功的；有没有超过 6 小时还在 running 的运行（#55）。
+- 自动拉取：设置 `internal_voice_auto` 走预览 → 确认 → 回读改成 `1`；每日巡检会查（日期按北京时间）：上一周（周一到周日）有没有成功的每周拉取，周三起才查；每月 3 号起上个月整月有没有成功；8 天前结束的周 / 月窗口里，有没有跑过、没成功、也不在补拉中的；有没有超过 6 小时还在 running 的运行（#55）。
 - 手动拉取：服务在跑时走 `POST /api/v3/internal-voice/pull/preview` → `confirm`。隔离数据目录试拉用命令行：`WORKDESK_DATA_DIR=<目录> node scripts/internal-voice-pull.mjs 2026-11-02 2026-11-08`；**不要**对正在被服务使用的数据目录再开命令行拉。
 - 命令行退出码：完整完成为 0，部分完成为 2（同范围再拉可补齐），失败或状态未知为 1。
 - 量：一周两条业务线约 1 万多个会话请求，并发 3，几十分钟；一次最多 31 天。

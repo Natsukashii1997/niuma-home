@@ -103,7 +103,7 @@ if [ -f "$DB" ]; then
   else bad "每日备份失败：$DAILY"; fi
 fi
 
-# 5. 内部原声自动拉取（设置里开着才查）：核对上一周、月度、历史失败窗口和卡住的运行（#55）。历史口径只查跑过但没成功的周 / 月，没跑过的窗口不在此列。
+# 5. 内部原声自动拉取（设置里开着才查）：核对上一周、月度、历史失败窗口和卡住的运行（#55）。历史口径只查跑过、没成功、也不在补拉中的周 / 月，没跑过的窗口不在此列。
 VOICE_AUTO=''
 if [ -f "$DB" ]; then
   VOICE_AUTO=$(sqlite3 -readonly "$DB" "SELECT value FROM settings WHERE key='internal_voice_auto';" 2>/dev/null); VOICE_AUTO_STATUS=$?
@@ -113,24 +113,25 @@ fi
 if [ -f "$DB" ] && [ "$VOICE_AUTO" = "1" ]; then
   VOICE_DB="$DATA_DIR/internal-voice.db"; [ -f "$VOICE_DB" ] || VOICE_DB="$DB" # 会话表已拆到单独的库（#82）；还没迁移时仍在主库
   voice_query() { local label="$1"; shift; local value; value=$(sqlite3 -readonly "$VOICE_DB" "/*HC_LABEL_${label}*/ $*" 2>/dev/null); local status=$?; if [ "$status" -ne 0 ]; then bad "内部原声巡检查询失败：$label"; return 1; fi; printf '%s' "$value"; }
-  # 本周一 = date('now','localtime','-6 days','weekday 1')（'weekday 1' 是往后找最近的周一，今天是周一则不动；先退 6 天才落在本周一）。
+  # 日期按 UTC+8 明确计算，与服务端窗口一致；不用 localtime，避免主机时区变化造成窗口不一致。
+  # 本周一 = date('now','+8 hours','-6 days','weekday 1')（'weekday 1' 是往后找最近的周一，今天是周一则不动；先退 6 天才落在本周一）。
   # 上一周 = 本周一往前 7 天 至 本周一前一天。直接写 date('now','weekday 1','-7 days') 在周二到周日会得到本周一，是错的。
-  WEEKLY=$(voice_query '上一周成功记录' "SELECT range_from || ' 至 ' || range_to || '（' || state || '）' FROM chat_pull_runs WHERE trigger='weekly' AND state='done' AND range_from=date('now','localtime','-6 days','weekday 1','-7 days') AND range_to=date('now','localtime','-6 days','weekday 1','-1 day') ORDER BY id DESC LIMIT 1;") && WEEKLY_OK=1 || WEEKLY_OK=0
-  WEEK_ELIGIBLE=$(voice_query '上一周检查日期' "SELECT strftime('%w','now','localtime') NOT IN ('1','2');") && WEEK_ELIGIBLE_OK=1 || WEEK_ELIGIBLE_OK=0
+  WEEKLY=$(voice_query '上一周成功记录' "SELECT range_from || ' 至 ' || range_to || '（' || state || '）' FROM chat_pull_runs WHERE trigger='weekly' AND state='done' AND range_from=date('now','+8 hours','-6 days','weekday 1','-7 days') AND range_to=date('now','+8 hours','-6 days','weekday 1','-1 day') ORDER BY id DESC LIMIT 1;") && WEEKLY_OK=1 || WEEKLY_OK=0
+  WEEK_ELIGIBLE=$(voice_query '上一周检查日期' "SELECT strftime('%w','now','+8 hours') NOT IN ('1','2');") && WEEK_ELIGIBLE_OK=1 || WEEK_ELIGIBLE_OK=0
   case "$WEEK_ELIGIBLE" in 0|1) ;; *) [ "$WEEK_ELIGIBLE_OK" -eq 0 ] || bad "内部原声巡检查询失败：上一周检查日期"; WEEK_ELIGIBLE_OK=0;; esac
   if [ "$WEEKLY_OK" -eq 1 ] && [ "$WEEK_ELIGIBLE_OK" -eq 1 ] && [ "$WEEK_ELIGIBLE" = "1" ]; then
     if [ -n "$WEEKLY" ]; then ok "内部原声每周拉取：$WEEKLY"; else bad "内部原声上一周没有完整成功的每周拉取"; fi
   elif [ "$WEEKLY_OK" -eq 1 ] && [ "$WEEK_ELIGIBLE" = 0 ]; then ok "内部原声每周拉取尚未到检查日期"; fi
-  MONTHLY=$(voice_query '上月成功记录' "SELECT range_from || ' 至 ' || range_to FROM chat_pull_runs WHERE trigger='monthly' AND state='done' AND range_from=date('now','localtime','start of month','-1 month') AND range_to=date('now','localtime','start of month','-1 day') AND date('now','localtime') >= date('now','localtime','start of month','+2 days') LIMIT 1;") && MONTHLY_OK=1 || MONTHLY_OK=0
-  MONTH_ELIGIBLE=$(voice_query '上月检查日期' "SELECT date('now','localtime') >= date('now','localtime','start of month','+2 days');") && MONTH_ELIGIBLE_OK=1 || MONTH_ELIGIBLE_OK=0
+  MONTHLY=$(voice_query '上月成功记录' "SELECT range_from || ' 至 ' || range_to FROM chat_pull_runs WHERE trigger='monthly' AND state='done' AND range_from=date('now','+8 hours','start of month','-1 month') AND range_to=date('now','+8 hours','start of month','-1 day') AND date('now','+8 hours') >= date('now','+8 hours','start of month','+2 days') LIMIT 1;") && MONTHLY_OK=1 || MONTHLY_OK=0
+  MONTH_ELIGIBLE=$(voice_query '上月检查日期' "SELECT date('now','+8 hours') >= date('now','+8 hours','start of month','+2 days');") && MONTH_ELIGIBLE_OK=1 || MONTH_ELIGIBLE_OK=0
   case "$MONTH_ELIGIBLE" in 0|1) ;; *) [ "$MONTH_ELIGIBLE_OK" -eq 0 ] || bad "内部原声巡检查询失败：上月检查日期"; MONTH_ELIGIBLE_OK=0;; esac
   if [ "$MONTHLY_OK" -eq 1 ] && [ "$MONTH_ELIGIBLE_OK" -eq 1 ] && [ "$MONTH_ELIGIBLE" = "1" ]; then
     if [ -n "$MONTHLY" ]; then ok "内部原声上个月月度拉取：$MONTHLY"; else bad "内部原声上个月月度拉取还没完整成功"; fi
   elif [ "$MONTHLY_OK" -eq 1 ] && [ "$MONTH_ELIGIBLE" = 0 ]; then ok "内部原声月度拉取尚未到检查日期"; fi
-  GAP_COUNT=$(voice_query '历史窗口数量' "SELECT COUNT(*) FROM (SELECT 1 FROM chat_pull_runs WHERE trigger IN ('weekly','monthly') AND range_to < date('now','localtime','-8 days') GROUP BY trigger,range_from,range_to HAVING SUM(state='done')=0);") && GAP_COUNT_OK=1 || GAP_COUNT_OK=0
-  GAP_LIST=$(voice_query '历史窗口列表' "SELECT range_from || ' 至 ' || range_to || '（' || trigger || '）' FROM chat_pull_runs WHERE trigger IN ('weekly','monthly') AND range_to < date('now','localtime','-8 days') GROUP BY trigger,range_from,range_to HAVING SUM(state='done')=0 ORDER BY range_to LIMIT 3;") && GAP_LIST_OK=1 || GAP_LIST_OK=0
+  GAP_COUNT=$(voice_query '历史窗口数量' "SELECT COUNT(*) FROM (SELECT 1 FROM chat_pull_runs WHERE trigger IN ('weekly','monthly') AND range_to < date('now','+8 hours','-8 days') GROUP BY trigger,range_from,range_to HAVING SUM(state IN ('done','running'))=0);") && GAP_COUNT_OK=1 || GAP_COUNT_OK=0
+  GAP_LIST=$(voice_query '历史窗口列表' "SELECT range_from || ' 至 ' || range_to || '（' || trigger || '）' FROM chat_pull_runs WHERE trigger IN ('weekly','monthly') AND range_to < date('now','+8 hours','-8 days') GROUP BY trigger,range_from,range_to HAVING SUM(state IN ('done','running'))=0 ORDER BY range_to LIMIT 3;") && GAP_LIST_OK=1 || GAP_LIST_OK=0
   if [ "$GAP_COUNT_OK" -eq 1 ] && [ "$GAP_LIST_OK" -eq 1 ]; then
-    case "$GAP_COUNT" in ''|*[!0-9]*) bad "内部原声巡检查询失败：历史窗口数量";; 0) ok "内部原声没有已记录的失败窗口（只查跑过但没成功的周 / 月，没跑过的窗口不在此列）";; *) bad "内部原声有 $GAP_COUNT 个已记录的周 / 月窗口一直没成功：$GAP_LIST";; esac
+    case "$GAP_COUNT" in ''|*[!0-9]*) bad "内部原声巡检查询失败：历史窗口数量";; 0) ok "内部原声没有已记录的失败窗口（只查跑过、没成功、也不在补拉中的周 / 月，没跑过的窗口不在此列）";; *) bad "内部原声有 $GAP_COUNT 个已记录的周 / 月窗口跑过但没成功、也不在补拉中：$GAP_LIST";; esac
   fi
   STUCK=$(voice_query '卡住运行数量' "SELECT COUNT(*) FROM chat_pull_runs WHERE state='running' AND started_at < strftime('%Y-%m-%dT%H:%M:%S',datetime('now','-6 hours'));") && STUCK_OK=1 || STUCK_OK=0
   if [ "$STUCK_OK" -eq 1 ]; then case "$STUCK" in ''|*[!0-9]*) bad "内部原声巡检查询失败：卡住运行数量";; 0) ok "内部原声没有卡住的运行";; *) bad "内部原声有 $STUCK 次运行超过 6 小时仍未结束，可能收尾写库失败或进程被杀；看 /api/v3/internal-voice/status";; esac; fi
