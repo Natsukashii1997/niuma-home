@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { openDb, openVoiceDb, voiceDbFor, VOICE_DB_FILE, VOICE_SCHEMA, VOICE_TABLES } from '../server/db.mjs';
 import { migrateVoiceDb } from '../scripts/migrate-voice-db.mjs';
@@ -77,4 +77,26 @@ test('迁移：目标库里已经有数据就拒绝，不覆盖', t => {
   const voice = openVoiceDb(d);
   voice.exec("INSERT INTO chat_pull_runs (trigger,range_from,range_to,state,started_at) VALUES ('manual','a','b','done','t')"); voice.close();
   assert.throws(() => migrateVoiceDb({ dataDir: d, openHolders: free }), /目标库 .* 里已经有数据/);
+});
+
+test('迁移备份先验证目录私有；拒绝宽权限目录，缺失目录建成 0700，备份为 0600', t => {
+  const d = dir(t); legacy(d);
+  const main = new DatabaseSync(path.join(d, 'work-desk.db'));
+  const mainBefore = main.prepare('SELECT COUNT(*) n FROM chat_messages').get().n; main.close();
+  const openHolders = free;
+  const wide = path.join(d, 'wide');
+  mkdirSync(wide);
+  chmodSync(wide, 0o755);
+  const rejected = path.join(wide, 'backup.db');
+  assert.throws(() => migrateVoiceDb({ dataDir: d, backup: rejected, confirm: true, openHolders }), /备份目录必须只有本人可访问（0700），请换一个专用目录/);
+  assert.equal(existsSync(rejected), false);
+  assert.equal(statSync(wide).mode & 0o777, 0o755, '拒绝时不修改用户指定目录权限');
+  const unchanged = new DatabaseSync(path.join(d, 'work-desk.db'));
+  assert.equal(unchanged.prepare('SELECT COUNT(*) n FROM chat_messages').get().n, mainBefore); unchanged.close();
+
+  const privateDir = path.join(d, 'missing', 'backup');
+  const backup = path.join(privateDir, 'before.db');
+  assert.equal(migrateVoiceDb({ dataDir: d, backup, confirm: true, openHolders }).state, 'migrated');
+  assert.equal(statSync(privateDir).mode & 0o777, 0o700);
+  assert.equal(statSync(backup).mode & 0o777, 0o600);
 });

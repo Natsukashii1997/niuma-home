@@ -54,8 +54,10 @@ fi
 
 # 切换前备份真实数据库（新代码可能补表结构）
 if [ -f "$DATA_DIR/work-desk.db" ]; then
-  mkdir -p "$BASE/backups"
-  sqlite3 "$DATA_DIR/work-desk.db" ".backup '$BASE/backups/work-desk-$(date +%Y%m%d-%H%M%S)-before-$NAME.db'"
+  mkdir -p -m 700 "$BASE/backups"; chmod 700 "$BASE/backups"
+  BACKUP="$BASE/backups/work-desk-$(date +%Y%m%d-%H%M%S)-before-$NAME.db"
+  sqlite3 "$DATA_DIR/work-desk.db" ".backup '$BACKUP'"
+  chmod 600 "$BACKUP"
 fi
 
 # 后台服务外壳：只在后台运行、不显示 Dock 图标，「登录项」里显示为「牛马之家服务」

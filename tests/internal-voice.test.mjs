@@ -114,7 +114,7 @@ test('只拉大学辅导、国际课程：客户单聊全存，群里只存客�
   await done;
   const run = voice.status().runs.find(r => r.id === runId);
   assert.equal(run.state, 'done');
-  assert.deepEqual(run.stats, { staff: 2, singles: 2, groups: 1, conversationsDone: 3, conversationsFailed: 0, messages: 7, customerMessages: 6, voice: 1 });
+  assert.deepEqual(run.stats, { staff: 2, singles: 2, groups: 1, conversationsDone: 3, conversationsFailed: 0, listsUnstable: 0, messages: 7, customerMessages: 6, voice: 1 });
   const ids = voiceDbFor(db).prepare('SELECT msg_id FROM chat_messages ORDER BY msg_id').all().map(r => r.msg_id);
   assert.deepEqual(ids, ['g-m1', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6']);
   assert.ok(!ids.includes('g-m2'), '群里员工的话不存');
@@ -689,4 +689,128 @@ test('状态里的入库统计和原来合成一句的结果一致，且每项�
   const plan = store.prepare(`EXPLAIN QUERY PLAN ${STORED_SQL}`).all().map(r => r.detail).filter(d => d.includes('chat_messages'));
   assert.equal(plan.length, 5);
   for (const detail of plan) assert.match(detail, /USING COVERING INDEX/, detail);
+});
+
+// #55 审计第 4 条：会话列表第一遍翻完后上游又补进超过一页的新会话，补扫只读第 1 页会漏。
+// 一个销售；列表按最近消息倒序，size=100。每读到带「早于开始日期」会话的那一页（即一遍翻页的末页）后调用 grow，
+// 同一遍翻页内 total 不变，不触发「页间总数变化」。
+function growingApi(grow) {
+  const pad = n => String(n).padStart(3, '0');
+  let convs = [...Array.from({ length: 100 }, (_, i) => ({ id: `a${pad(i)}`, external_userid: `wa${i}`, external_name: `老会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' })),
+    { id: 'old', external_userid: 'wo', external_name: '更早', staff_remark: '', last_msg_time: '2026-10-01 00:00:00' }];
+  let passes = 0;
+  const page = (all, q, key = 'size') => { const size = Number(q.get(key) || 10), p = Number(q.get('page') || 1); return { items: all.slice((p - 1) * size, p * size), total: all.length, total_page: Math.max(1, Math.ceil(all.length / size)) }; };
+  const fetchImpl = async url => {
+    const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
+    if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], q, 'limit'));
+    if (u.pathname.endsWith('/room/conversation/list')) return ok(page([], q));
+    if (u.pathname.endsWith('/customer/conversation/list')) {
+      const data = page(convs, q);
+      if (data.items.some(c => c.last_msg_time < '2026-11-02')) convs = [...grow(++passes), ...convs];
+      return ok(data);
+    }
+    if (u.pathname === '/api/chats/by/conversation/message/list') {
+      const id = q.get('conversation_id');
+      return ok(page([{ msg_id: `${id}-1`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }], q));
+    }
+    return { status: 404, json: async () => ({}) };
+  };
+  return { fetchImpl };
+}
+
+test('#55-4 第一遍翻完后上游补进超过一页的新会话：补扫要完整翻页，不能只读第 1 页', async t => {
+  const pad = n => String(n).padStart(3, '0');
+  const db = database(t), voice = voiceFor(db, growingApi(pass => pass === 1
+    ? Array.from({ length: 120 }, (_, i) => ({ id: `n${pad(i)}`, external_userid: `wn${i}`, external_name: `新会话${i}`, staff_remark: '', last_msg_time: '2026-11-10 09:00:00' })) : []));
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  const run = voice.status().runs[0];
+  assert.equal(run.state, 'done', JSON.stringify(run));
+  assert.equal(run.stats.singles, 220, '第 1 页之后的 20 个新会话也要补上');
+  assert.equal(voiceDbFor(db).prepare("SELECT COUNT(DISTINCT conversation_id) n FROM chat_messages").get().n, 220);
+});
+
+function changingListApi(alwaysChange) {
+  const conversations = Array.from({ length: 100 }, (_, i) => ({ id: `c${i}`, external_userid: `w${i}`, external_name: `会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' }));
+  let changes = 0, requests = 0;
+  const page = (items, q, key = 'size') => { const n = Number(q.get(key) || 100), p = Number(q.get('page') || 1); return { items: items.slice((p - 1) * n, p * n), total: items.length, total_page: Math.max(1, Math.ceil(items.length / n)) }; };
+  const fetchImpl = async url => {
+    const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
+    if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], q, 'limit'));
+    if (u.pathname.endsWith('/room/conversation/list')) return ok(page([], q));
+    if (u.pathname.endsWith('/customer/conversation/list')) {
+      requests++;
+      const data = page(conversations, q);
+      if (q.get('page') === '1' && (alwaysChange || changes === 0)) {
+        changes++;
+        conversations.unshift({ id: `new${changes}`, external_userid: `wn${changes}`, external_name: '新会话', staff_remark: '', last_msg_time: '2026-11-10 09:00:00' });
+      }
+      return ok(data);
+    }
+    if (u.pathname === '/api/chats/by/conversation/message/list') return ok(page([{ msg_id: `${q.get('conversation_id')}-m`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }], q));
+    return { status: 404, json: async () => ({}) };
+  };
+  return { fetchImpl, getRequests: () => requests };
+}
+
+test('会话列表翻页时总数变化：整遍重来并收进新会话', async t => {
+  const db = database(t), voice = voiceFor(db, changingListApi(false));
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  assert.equal(voice.status().runs[0].state, 'done');
+  assert.equal(voiceDbFor(db).prepare("SELECT COUNT(*) n FROM chat_conversations WHERE id LIKE 'new%'").get().n, 1);
+});
+
+test('会话列表每遍总数都变化：重试耗尽后记 partial 和 listsUnstable', async t => {
+  const api = changingListApi(true), db = database(t), voice = voiceFor(db, api);
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  const run = voice.status().runs[0];
+  assert.equal(run.state, 'partial', JSON.stringify(run));
+  assert.ok(run.stats.listsUnstable >= 1, JSON.stringify(run.stats));
+  // 首遍时列表正好 100 条，读 1 页就结束（1 次）；此后每遍读完第 1 页上游就加一条，第 2 页总数对不上（每遍 2 次）。
+  // 第 6 次变化超过重来上限后停止，故共 1 + 6 × 2 = 13 次。
+  assert.equal(api.getRequests(), 13);
+});
+
+test('会话列表翻页期间缩容：页数变化先触发整遍重来', async t => {
+  let total = 101, pageTwoRequests = 0;
+  const fetchImpl = async url => {
+    const u = new URL(url), q = u.searchParams, ok = data => ({ status: 200, json: async () => ({ status: 'success', data }) });
+    const page = (all, key = 'size') => { const size = Number(q.get(key) || 100), p = Number(q.get('page') || 1); return { items: all.slice((p - 1) * size, p * size), total: all.length, total_page: Math.max(1, Math.ceil(all.length / size)) }; };
+    if (u.pathname === '/api/staff/list') return ok(page([{ userid: 's1', name: '销售', department_name: '大学销售企微-小王组', has_conversation: true }], 'limit'));
+    if (u.pathname.endsWith('/room/conversation/list')) return ok(page([]));
+    if (u.pathname.endsWith('/customer/conversation/list')) {
+      if (q.get('page') === '2') { pageTwoRequests++; total = 100; return ok({ items: [], total, total_page: 1 }); }
+      return ok(page(Array.from({ length: total }, (_, i) => ({ id: `c${i}`, external_userid: `w${i}`, external_name: `会话${i}`, staff_remark: '', last_msg_time: '2026-11-08 12:00:00' }))));
+    }
+    if (u.pathname === '/api/chats/by/conversation/message/list') return ok(page([{ msg_id: `${q.get('conversation_id')}-m`, msg_time: '2026-11-05 09:00:00', msg_type: 'text', from: 'wm', from_role: { value: 1 }, msg_content: '你好' }]));
+    return { status: 404, json: async () => ({}) };
+  };
+  const db = database(t), voice = voiceFor(db, { fetchImpl });
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  assert.equal(voice.status().runs[0].state, 'done');
+  assert.equal(voice.status().runs[0].stats.singles, 100);
+  assert.equal(pageTwoRequests, 1);
+});
+
+test('#55-4 每一轮补扫都冒出新会话、到上限仍不稳定：不能记 done，记 partial 并说明会话列表在变化', async t => {
+  const db = database(t), voice = voiceFor(db, growingApi(pass => [{ id: `g${pass}`, external_userid: `wg${pass}`, external_name: `又来${pass}`, staff_remark: '', last_msg_time: '2026-11-10 09:00:00' }]));
+  await voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' }).done;
+  const run = voice.status().runs[0];
+  assert.equal(run.state, 'partial', JSON.stringify(run));
+  assert.ok(run.stats.listsUnstable >= 1, JSON.stringify(run.stats));
+  assert.match(run.error, /会话列表/);
+});
+
+// #55 审计第 7 条：会话事务回滚后，运行统计不能还算着回滚掉的消息。
+test('#55-7 会话事务中途插入失败回滚：入库统计只算已提交的消息', async t => {
+  const db = database(t), store = voiceDbFor(db);
+  store.exec("CREATE TRIGGER fail_m2 BEFORE INSERT ON chat_messages WHEN NEW.msg_id = 'm2' BEGIN SELECT RAISE(ABORT, '注入失败'); END");
+  const voice = voiceFor(db, fakeApi());
+  const { runId, done } = voice.start({ from: '2026-11-02', to: '2026-11-08', trigger: 'manual' });
+  await done;
+  const run = voice.status().runs.find(r => r.id === runId);
+  assert.equal(store.prepare("SELECT COUNT(*) n FROM chat_messages WHERE conversation_id='c1'").get().n, 0, 'c1 整个会话回滚');
+  const stored = store.prepare('SELECT COUNT(*) n FROM chat_messages WHERE run_id=?').get(runId).n;
+  const customer = store.prepare('SELECT COUNT(*) n FROM chat_messages WHERE run_id=? AND from_role=1').get(runId).n;
+  const voiceCount = store.prepare("SELECT COUNT(*) n FROM chat_messages WHERE run_id=? AND msg_type='voice'").get(runId).n;
+  assert.deepEqual([run.stats.messages, run.stats.customerMessages, run.stats.voice], [stored, customer, voiceCount], JSON.stringify(run));
 });
