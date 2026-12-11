@@ -162,10 +162,12 @@ test('真实 sqlite3 按上一周范围检查 done，忽略更早和失败记录
 });
 
 test('真实 sqlite3 历史窗口把 running 算作处理中，不报缺口', macOnly, t => {
-  const running = realSqliteScenario(t, `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now'),('weekly','2026-10-01','2026-10-07','running','now');`);
+  // 上一周要有成功记录：周三到周日会查，缺了退出码就是 1，和这里要验的历史窗口无关（周一、周二宽限，所以只在周三以后红）
+  const lastWeekDone = "INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly',date('now','+8 hours','-6 days','weekday 1','-7 days'),date('now','+8 hours','-6 days','weekday 1','-1 day'),'done','now');";
+  const running = realSqliteScenario(t, `${lastWeekDone} INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now'),('weekly','2026-10-01','2026-10-07','running','now');`);
   assert.equal(running.status, 0, running.stdout + running.stderr);
   assert.match(running.stdout, /没有已记录的失败窗口/);
-  const failed = realSqliteScenario(t, `INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now');`);
+  const failed = realSqliteScenario(t, `${lastWeekDone} INSERT INTO chat_pull_runs(trigger,range_from,range_to,state,started_at) VALUES('weekly','2026-10-01','2026-10-07','failed','now');`);
   assert.equal(failed.status, 1, failed.stdout + failed.stderr);
   assert.match(failed.stdout, /有 1 个已记录的周 \/ 月窗口/);
 });
