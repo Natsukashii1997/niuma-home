@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useApi } from "../../api.js";
+import { useApi, useFreshApi } from "../../api.js";
 import { allSources, pageInfo } from "./page-info.js";
 
 // 底部状态栏「跟着页面」（用户 2026-10-19 选定 C 版，去掉页面图标和页面名）：最前面一个彩色小方块，后面直接写这一页的信息；
@@ -27,7 +27,7 @@ export function StatusBar({ page, onCommand }) {
     window.addEventListener("workdesk:kb-synced", update);
     return () => window.removeEventListener("workdesk:kb-synced", update);
   }, [page, state.reload]);
-  const todos = useApi(page === "user" ? "/api/v3/home/todo" : null).data?.items; // 只有用户页才多读一次待办
+  const todos = useFreshApi(page === "user" ? "/api/v3/home/todo" : null).data?.items; // 只有用户页才多读一次待办；后台刷新完自动换新（#128）
   const [open, setOpen] = useState(false);
   const info = pageInfo(page, { data: state.data, error: state.error, todos });
   const sources = state.data ? allSources(state.data.sources) : [];

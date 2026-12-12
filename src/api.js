@@ -93,6 +93,7 @@ export function useFreshApi(path, { refreshPath = `${path}?refresh=1`, refreshMe
   const [request, setRequest] = useState({ tick: 0, force: false });
   const reload = useCallback(() => setRequest(r => ({ tick: r.tick + 1, force: true })), []);
   useEffect(() => {
+    if (!path) return undefined; // 不传路径就不读（状态栏只在用户页读待办）
     let active = true, timer;
     setState(s => ({ ...s, loading: !s.data, busy: true, error: undefined }));
     async function read(force) {

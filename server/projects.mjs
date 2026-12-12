@@ -131,20 +131,27 @@ export function projectView(source) {
 
 // 只缓存完整读取；失败不会退回旧来源或旧快照伪装成功。
 // staleWhileRevalidate：有旧结果（含服务重启前存下的快照）时先返回旧结果，过期的话后台再读一次；写入前的读取仍传 refresh 现读。
-// 单次调用传 stale: true 也按这个办（首页待办用，#128）；其他调用方不传，仍按过期时间现读。reader.state() 给出是否在后台刷新、旧结果是哪个时间读的。
+// 单次调用传 stale: true（首页待办用，#128）：有旧结果先返回、过期的在后台读一次。服务重启前存下的快照只给 stale 调用看，
+// 放在单独的 saved 里、不进共享缓存，其他调用方（不传 stale）的读取完全不受影响（#128 审查 NMH128-P2-01）。
+// reader.state() 给出当前来源是否在后台刷新、给出去的旧结果是哪个时间读的、最近一次读取失败的原因（成功后清掉）。
 export function createConfiguredReader(db, kind, config, read, { now = Date.now, ttl = 300_000, onSource, staleWhileRevalidate = false, withStatus = false } = {}) {
-  let cache, inflight, failed, savedLoaded = false;
+  let cache, inflight, failed, saved;
   const loadSaved = () => {
-    savedLoaded = true;
-    if (cache) return;
     const row = db.prepare('SELECT payload, updated_at FROM v3_snapshots WHERE kind=?').get(kind);
-    try { const saved = row && JSON.parse(row.payload); if (saved?.identity && saved.value) cache = { identity: saved.identity, at: Date.parse(row.updated_at) || 0, value: saved.value }; } catch { cache = undefined; }
+    try { const value = row && JSON.parse(row.payload); return value?.identity && value.value ? { identity: value.identity, at: Date.parse(row.updated_at) || 0, value: value.value } : undefined; } catch { return undefined; }
   };
-  if (staleWhileRevalidate) loadSaved();
+  if (staleWhileRevalidate) cache = loadSaved();
   const reader = async ({ refresh = false, stale = false } = {}) => {
     const cfg = config(), identity = fingerprint(cfg), at = now();
-    if (!refresh && stale && !savedLoaded) loadSaved();
-    if (!refresh && (staleWhileRevalidate || stale) && cache?.identity === identity) {
+    if (!refresh && stale && !staleWhileRevalidate) {
+      if (cache?.identity !== identity && saved?.identity !== identity) saved = loadSaved();
+      const base = cache?.identity === identity ? cache : saved?.identity === identity ? saved : null;
+      if (base) {
+        if (at - base.at >= ttl && inflight?.identity !== identity && !(failed?.identity === identity && at < failed.until)) start(cfg, identity, at).catch(() => {});
+        return structuredClone(base.value);
+      }
+    }
+    if (!refresh && staleWhileRevalidate && cache?.identity === identity) {
       if (at - cache.at >= ttl && inflight?.identity !== identity && !(failed?.identity === identity && at < failed.until)) start(cfg, identity, at).catch(() => {});
       return result(cache.value, identity);
     }
@@ -154,8 +161,8 @@ export function createConfiguredReader(db, kind, config, read, { now = Date.now,
     return result(await start(cfg, identity, at), identity);
   };
   reader.state = () => {
-    const identity = fingerprint(config());
-    return { refreshing: inflight?.identity === identity, fetchedAt: cache?.identity === identity ? new Date(cache.at).toISOString() : null };
+    const identity = fingerprint(config()), base = cache?.identity === identity ? cache : saved?.identity === identity ? saved : null;
+    return { refreshing: inflight?.identity === identity, fetchedAt: base ? new Date(base.at).toISOString() : null, error: failed?.identity === identity ? failed.error.message : null };
   };
   return reader;
   function result(value, identity) {

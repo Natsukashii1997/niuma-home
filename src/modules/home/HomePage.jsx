@@ -3,7 +3,7 @@ import { useApi, useFreshApi } from "../../api.js";
 import { href } from "../../router.js";
 import { Card, Loadable, Placeholder, SampleBadge, StatusMark } from "../../ui/components.jsx";
 import { AgentFace, FlipNumber, PixelIcon } from "../../ui/bitmap.jsx";
-import { currentMonth, deliveryMonth, deliverySteps, daysToDeadline, shortMonth } from "../../constants.js";
+import { beijingTime, currentMonth, deliveryMonth, deliverySteps, daysToDeadline, shortMonth } from "../../constants.js";
 import { CodexCard } from "./CodexStrip.jsx";
 import { VoiceCloud, voiceIssue } from "../voice/VoicePage.jsx";
 import { PRESETS } from "../assistants/presets.js";
@@ -100,12 +100,20 @@ const daysUntil = (due) => { const t = new Date(); const m = /^(?:(\d{4})-)?(\d{
 function TodoCard() {
   const state = useFreshApi("/api/v3/home/todo"); // 先显示上次读到的，后台读完自动换新（#128）
   return (
-    <Card className="col-4 todo-card" dither title={<><PixelIcon name="alert" /> 待我处理</>} extra={state.isSample ? <SampleBadge task={state.task} /> : null}>
+    <Card className="col-4 todo-card" dither title={<><PixelIcon name="alert" /> 待我处理</>} extra={state.isSample ? <SampleBadge task={state.task} /> : <TodoFreshness data={state.data} />}>
       <Loadable state={state} name="待我处理">
         {({ items }) => !items.length ? <p className="muted">没有待处理的事</p> : <TodoList items={items} />}
       </Loadable>
     </Card>
   );
+}
+
+// 待办不是刚读的就标出来（#128 审查 NMH128-P1-01）：后台读取失败时保留上次成功的列表并写明截至时间；正在更新时写上次读取时间。刚读到的不标。
+function TodoFreshness({ data }) {
+  if (!data || (!data.refreshError && !data.refreshing)) return null;
+  const at = beijingTime(data.fetchedAt || "").slice(5); // 北京时间「MM-DD HH:mm」
+  if (data.refreshing) return <span className="small muted">正在更新{at ? ` · 上次读取 ${at}` : ""}</span>;
+  return <span className="small warn-text" title={data.refreshError}>更新失败 · 显示{at ? ` ${at} ` : "上次"}的数据</span>;
 }
 
 // 卡片高度跟着同一行（不被待办撑长，用户 2026-10-19）：放得下几条显示几条，其余按去处汇总成「还有 N 项」链接，点了跳到对应页面。

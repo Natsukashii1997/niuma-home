@@ -25,7 +25,7 @@ test('单次 stale：服务重启后先回存下的快照，后台读一次；�
   hold = gate();
   assert.equal(await read({ stale: true }), 'saved');
   assert.equal(calls, 1);
-  assert.deepEqual(read.state(), { refreshing: true, fetchedAt: new Date(1_000).toISOString() });
+  assert.deepEqual(read.state(), { refreshing: true, fetchedAt: new Date(1_000).toISOString(), error: null });
   assert.equal(await read({ stale: true }), 'saved', '后台读取进行中，不重复发起');
   assert.equal(calls, 1);
   hold.open(); await turn();
@@ -85,9 +85,83 @@ test('首页待办：传 stale 给两个来源，返回 items / refreshing / 较
   timeline.state = () => ({ refreshing: false, fetchedAt: '2026-12-12T02:00:00.000Z' });
   const projects = { list: async opts => { seen.push(['projects', opts]); return []; }, state: () => ({ refreshing: true, fetchedAt: '2026-12-11T10:00:00.000Z' }) };
   const read = createTodoReader(db, { timeline, projects, now: () => Date.parse('2026-12-12T12:00:00+08:00') });
-  assert.deepEqual(await read(), { items: [], refreshing: true, fetchedAt: '2026-12-11T10:00:00.000Z' });
+  assert.deepEqual(await read(), { items: [], refreshing: true, fetchedAt: '2026-12-11T10:00:00.000Z', refreshError: null });
   assert.deepEqual(seen, [['timeline', { stale: true }], ['projects', { stale: true }]]);
   seen.length = 0;
   await read({ refresh: true });
   assert.deepEqual(seen, [['timeline', { refresh: true }], ['projects', { refresh: true }]]);
+});
+
+// ---- #128 审查第 1 轮返修 ----
+
+test('NMH128-P2-01：快照在过期时间内，先 stale 读过，不传 stale 的调用仍现读（快照不进共享缓存）', async t => {
+  const db = database(t); let calls = 0;
+  saveSnapshot(db, 'proj3', { identity: fingerprint({ url: 'same' }), value: 'saved' }, new Date(9_950).toISOString());
+  const read = createConfiguredReader(db, 'proj3', () => ({ url: 'same' }), async () => { calls++; return 'live'; }, { now: () => 10_000, ttl: 100 });
+  assert.equal(await read({ stale: true }), 'saved');
+  assert.equal(calls, 0, '快照未过期，不后台读');
+  assert.equal(await read(), 'live', '不传 stale：内存里没有现读结果，照旧现读');
+  assert.equal(calls, 1);
+});
+
+test('NMH128-P1-01：项目推进后台刷新失败时记下原因、旧结果照给；成功后清掉', async t => {
+  const db = database(t); let at = 10_000, fail = true;
+  saveSnapshot(db, 'proj4', { identity: fingerprint({ url: 'same' }), value: 'saved' }, new Date(1_000).toISOString());
+  const read = createConfiguredReader(db, 'proj4', () => ({ url: 'same' }), async () => { if (fail) throw new Error('飞书不通'); return 'new'; }, { now: () => at, ttl: 100 });
+  assert.equal(await read({ stale: true }), 'saved');
+  await turn();
+  assert.deepEqual(read.state(), { refreshing: false, fetchedAt: new Date(1_000).toISOString(), error: '飞书不通' });
+  assert.equal(await read({ stale: true }), 'saved', '失败后再打开仍给上次成功的结果');
+  at += 60_001; fail = false;
+  assert.equal(await read({ stale: true }), 'saved');
+  await turn();
+  assert.equal(read.state().error, null);
+  assert.equal(await read({ stale: true }), 'new');
+});
+
+test('NMH128-P2-02：A 来源读取中切到 B，A 失败不清 B 的快照、不把 A 的状态报给 B，B 自己能刷新', async t => {
+  const db = database(t); let at = Date.parse('2026-12-12T12:00:00+08:00');
+  const A = JSON.stringify({ ...TIMELINE_SOURCE, token: 'SourceA' }), B = JSON.stringify({ ...TIMELINE_SOURCE, token: 'SourceB' });
+  saveSetting(db, 'timeline_source', A);
+  await createTimelineReader(db, { now: () => at, readSheets: async () => sheets })();
+  const holdA = gate(), holdB = gate(), calls = [];
+  const reader = createTimelineReader(db, { now: () => at, readSheets: async ({ source }) => {
+    calls.push(source.token);
+    if (source.token === 'SourceA') { await holdA.promise; throw Object.assign(new Error('A 读取失败'), { status: 502 }); }
+    await holdB.promise; return sheets;
+  } });
+  at += 3_600_000;
+  assert.ok(await reader({ stale: true }), 'A：先回快照');
+  assert.deepEqual(calls, ['SourceA']);
+  const bValue = { marker: 'B', agenda: [] }, bAt = at - 60_000 * 20;
+  saveSnapshot(db, 'timeline', { identity: B, value: bValue }, new Date(bAt).toISOString());
+  saveSetting(db, 'timeline_source', B);
+  assert.deepEqual(await reader({ stale: true }), bValue, 'B：回 B 的快照');
+  assert.deepEqual(calls, ['SourceA', 'SourceB'], 'B 不加入 A 的读取，自己发起');
+  assert.equal(reader.state().refreshing, true);
+  holdA.open(); await turn(); await turn();
+  assert.deepEqual(reader.state(), { refreshing: true, fetchedAt: new Date(bAt).toISOString(), error: null }, 'A 的失败不算到 B 头上');
+  assert.deepEqual(await reader({ stale: true }), bValue, 'B 的快照还在');
+  holdB.open(); await turn(); await turn();
+  assert.equal(reader.state().refreshing, false);
+  assert.equal(reader.state().fetchedAt, new Date(at).toISOString());
+  assert.deepEqual(calls, ['SourceA', 'SourceB']);
+});
+
+test('NMH128-P1-01：时间线后台刷新失败时记下原因，成功后清掉；首页待办把原因带出去', async t => {
+  const db = database(t); let at = Date.parse('2026-12-12T12:00:00+08:00'), fail = false;
+  saveSetting(db, 'timeline_source', JSON.stringify(TIMELINE_SOURCE));
+  const reader = createTimelineReader(db, { now: () => at, readSheets: async () => { if (fail) throw Object.assign(new Error('飞书不通'), { status: 502 }); return sheets; } });
+  await reader();
+  at += 600_001; fail = true;
+  await reader({ stale: true }); await turn(); await turn();
+  assert.equal(reader.state().error, '飞书不通');
+  const todo = createTodoReader(db, { timeline: Object.assign(async opts => reader(opts), { state: reader.state }), projects: { list: async () => [], state: () => ({ refreshing: false, fetchedAt: null, error: null }) } });
+  const body = await todo();
+  assert.equal(body.refreshError, '时间线：飞书不通');
+  assert.equal(body.refreshing, false);
+  at += 600_001; fail = false;
+  await reader({ stale: true }); await turn(); await turn();
+  assert.equal(reader.state().error, null);
+  assert.equal((await todo()).refreshError, null);
 });

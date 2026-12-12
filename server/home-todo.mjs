@@ -29,7 +29,8 @@ export function todoView({ timeline, projects, campaign, matrices, settings, per
 }
 
 // 首页待办（#128）：时间线和项目推进有旧结果就先用旧结果（stale），过期的在后台读飞书，不让首页等 8 秒；
-// refreshing 为真时页面隔一会儿再读，换成新结果。refresh=true 两个来源都现读。
+// refreshing 为真时页面隔一会儿再读，换成新结果；后台读取失败时 refreshError 写原因，页面保留旧列表并标明（#128 审查 NMH128-P1-01）。
+// refresh=true 两个来源都现读。
 // 到期天数始终按「现在」算，旧结果只会漏掉上次读取之后飞书上的改动。
 export function createTodoReader(db, { timeline, projects, now = Date.now }) {
   return async ({ refresh = false } = {}) => {
@@ -41,6 +42,7 @@ export function createTodoReader(db, { timeline, projects, now = Date.now }) {
       items: todoView({ timeline: tl, projects: ps, campaign: getRecord(db, 'campaign', 'current'), matrices: availablePriceMatrices(db), settings: priceSettings(db), personal: listRecords(db, 'selftalk-todo') }, now()),
       refreshing: states.some(x => x.refreshing),
       fetchedAt: times[0] || null, // 两个来源里较旧的那次读取时间
+      refreshError: [['时间线', timeline.state?.()], ['项目推进', projects.state?.()]].filter(([, x]) => x?.error).map(([name, x]) => `${name}：${x.error}`).join('；') || null,
     };
   };
 }
