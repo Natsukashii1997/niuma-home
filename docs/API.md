@@ -476,6 +476,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 ## 2026-10-23 审核后接口调整
 
 - `GET /api/v3/voice`：来源未接通不再返回 503，改为 `200 { unavailable: true, code: "VOICE_…", error }`，页面据此显示模拟数据并标明；合格空榜仍是 `200 { empty: true, hot: [] }`；其余读取失败仍按状态码返回。
+- 页面打开计数（#128）：页面读接口时带请求头 `x-niuma-page`（路由前两段里的英文段，如 `home`、`marketing/prices`）；服务端不改任何返回，只把页面名和时间记到 `<数据目录>/logs/page-views.jsonl`，见 [OPERATIONS](OPERATIONS.md)「页面打开计数」。
 - `GET /api/v3/home/todo`：返回 `{ items, refreshing, fetchedAt }`（#128 起；原来直接返回数组）。时间线和项目推进有旧结果就先用旧结果、过期的在后台读飞书，`refreshing` 为真时页面隔 1.5 秒再读；`fetchedAt` 是两个来源里较旧的那次读取时间；`?refresh=1` 两个来源都现读。`items` 每项 `{ kind, text, sub?, due, dueDate?, href, urgent? }`。`text` 是主行（节点名 / 方案名），`sub` 是次行小字（项目 · 负责人 · 到期，或 SKU 名）；原先拼在 `text` 里的项目名移到 `sub`。
 - `GET /api/v3/mentor`：先回落库快照（`v3_snapshots.mentor`），超过 5 分钟后台重读飞书；`POST /api/v3/mentor/refresh` 仍现读。
 - `GET /api/reports`：解析结果落库（`v3_snapshots` 的 `reports:<文档 URL>`），服务重启后先回上次完整结果，再按 staleWhileRevalidate 刷新。
@@ -543,7 +544,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 
 给 `#/pm` 页面用（入口切换前不进侧栏），路由在 `server/routes/pm.mjs`，同源调用、只监听 127.0.0.1，和其他页面接口一样过 `checkOrigin`。智能体不调这里，只走 workdesk MCP。**确认人、核实人一律由服务端记为常浩**（`pm-model.mjs` 的 `OWNER`），请求里写的 `by` 不认。写操作只有「预览 → 确认」：
 
-- **读**：`GET /api/v3/pm/projects`；`GET /api/v3/pm/projects/:id`（项目、阶段、里程碑、需求树带汇总、任务、指标、对账、决策、待决策、风险）；`GET /api/v3/pm/projects/:id/events`（可加 `?targetType=&targetId=`，两个要一起给）；`GET /api/v3/pm/projects/:id/submissions`（可加 `?state=pending|decided`）；`GET /api/v3/pm/metrics/:id/versions`。
+- **读**：`GET /api/v3/pm/projects`；`GET /api/v3/pm/projects/:id`（项目、阶段、里程碑、需求树带汇总、任务、指标、对账、决策、待决策、风险；`lastSyncAt` 是这个项目外部来源最后一次同步的时间，没有来源为 null，#128）；`GET /api/v3/pm/projects/:id/events`（可加 `?targetType=&targetId=`，两个要一起给）；`GET /api/v3/pm/projects/:id/submissions`（可加 `?state=pending|decided`）；`GET /api/v3/pm/metrics/:id/versions`。
 - **提交预览**：`GET /api/v3/pm/submissions/:id`。在提交（服务层 `submission`）之外每项多给 `targetLabel`（对象名）、`fieldNow`（字段现在的样子，外部权威字段给外部值、冲突和裁定，外加 `version`）、`cascadeOf`（跟随项指向的父级那一项），`evidence` 每条给 `new`、`sourceSystem`、`locator`、`url`、`occurredAt`、`excerpt`、`tier` 和 `proves: { field, value }`（它证明的值；建对象、对象本身的证据为 `null`）；引用的已有证据查出原记录。
 - **确认 / 拒绝**：`POST /api/v3/pm/submissions/:id/confirm`、`POST /api/v3/pm/submissions/:id/reject`，正文 `{ only?: [提交项 ID] }`，不给就处理全部待确认项；`only` 里有不属于这个提交的 ID 回 400。确认返回 `{ submission: <预览>, results: [{ id, state, eventId?, createdId?, error? }] }`；全部项处理完提交才变 `decided`。
 - **常浩在页面上直接改**：`POST /api/v3/pm/projects/:id/changes/preview`，正文 `{ items, note?, idempotencyKey? }`（不给 key 就每次生成新的），提交项格式同智能体，生成一份 `origin: 'page'`、`agent: '常浩'` 的提交并返回预览，再用上面的确认接口。和智能体的区别只在白名单：能改 `owner` 字段（健康度、阶段、决策改已决定、验收改已验收等）、能引用同项目的已有证据 `{ id }`、能写「已确认」档位的证据（不用带核实人和时间，请求里带了也不认；确认那一刻由服务端记为常浩和当时的时间，NMP110-P2-04）；不能用 `suggest`，`system` 字段和外部权威字段照样 422（外部权威字段只能附证据或处理冲突）。
