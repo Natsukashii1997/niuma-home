@@ -199,3 +199,30 @@ test('NMH128-P1-02 / P2-02：A、B 同时在读，B 先失败、A 后失败，�
   saveSetting(db, 'timeline_source', A);
   assert.equal(reader.state().error, 'SourceA 读取失败');
 });
+
+test('NMH128-P1-03 / P2-04：项目推进 A、B 来源各记失败和进行中读取，B 先结束不清 A，切回 A 不重复读，B 的失败原因不被 A 盖掉', async t => {
+  const db = database(t); let source = 'A', at = 10_000;
+  const holds = { A: gate(), B: gate() }, calls = [];
+  for (const s of ['A', 'B']) saveSnapshot(db, 'proj5', { identity: fingerprint({ source: s }), value: `saved-${s}` }, new Date(1_000).toISOString());
+  const read = createConfiguredReader(db, 'proj5', () => ({ source }), async cfg => { calls.push(cfg.source); await holds[cfg.source].promise; throw new Error(`${cfg.source} 读取失败`); }, { now: () => at, ttl: 100 });
+  // 快照表每种只存一份：最后存的是 B；A 来源先现读起一个进行中的读取
+  const joinedA = read(); joinedA.catch(() => {});
+  assert.deepEqual(calls, ['A']);
+  source = 'B';
+  assert.equal(await read({ stale: true }), 'saved-B', 'B：回 B 的快照并后台读');
+  assert.deepEqual(calls, ['A', 'B']);
+  holds.B.open(); await turn(); await turn();
+  assert.equal(read.state().error, 'B 读取失败');
+  source = 'A';
+  assert.equal(read.state().refreshing, true, 'B 结束不清 A 的进行中读取');
+  const again = read(); again.catch(() => {});
+  assert.deepEqual(calls, ['A', 'B'], '切回 A 加入原来的读取，不重复读');
+  holds.A.open();
+  await assert.rejects(joinedA, /A 读取失败/); await assert.rejects(again, /A 读取失败/); await turn();
+  assert.equal(read.state().error, 'A 读取失败');
+  source = 'B';
+  assert.equal(read.state().error, 'B 读取失败', 'A 后失败不盖掉 B 的失败原因');
+  assert.equal(read.state().refreshing, false);
+  const todo = createTodoReader(db, { timeline: Object.assign(async () => ({ anomalies: [] }), { state: () => ({ refreshing: false, fetchedAt: null, error: null }) }), projects: { list: async opts => read(opts), state: () => read.state() } });
+  assert.equal((await todo()).refreshError, '项目推进：B 读取失败');
+});
