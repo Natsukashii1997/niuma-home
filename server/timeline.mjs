@@ -231,6 +231,7 @@ export async function readTimelineSheets({ run = execute, source = TIMELINE_SOUR
     if (found.length !== 1) throw failure(502, `未能唯一定位${i + 1}月月历，未更新快照`);
     return found[0].sheet_name;
   });
+  // 一张接一张读，不并发：#128 试过 4 路并发，12 次里有 2 次约 150 毫秒就失败（串行 1019 次只失败 1 次），见 LESSONS L-24。
   const sheets = [];
   for (const name of [...REGION_SHEETS, ...monthly]) {
     const found = info.sheets.filter(s => s.sheet_name === name && s.resource_type === 'sheet' && s.is_hidden === false);
@@ -265,14 +266,44 @@ export function mergeTimelines(parts) {
   return out;
 }
 
+// stale: true（首页待办用，#128）：有旧结果就先返回，过期了在后台读一次，同一来源同一过期周期里只试一次（失败也不连着重试）。
+// 服务重启前存下的快照只给 stale 调用看，放在单独的 saved 里、不进共享缓存（#128 审查 NMH128-P2-01）；不传 stale 的调用方行为不变：过期就现读。
+// 进行中的读取、尝试时间、失败原因都按来源身份各记一份（Map），切换来源后旧来源的读取和失败不会污染新来源（NMH128-P2-02、P1-02）。
+// reader.state() 给出当前来源是否在后台刷新、给出去的旧结果是哪个时间读的、最近一次读取失败的原因（成功后清掉）。
 export function createTimelineReader(db, { readSheets = readTimelineSheets, now = Date.now, ttl = 600_000, onSource = () => {} } = {}) {
-  let cached, pending, at = -Infinity, cachedIdentity;
-  return async ({ refresh = false } = {}) => {
+  let cached, at = -Infinity, cachedIdentity, saved;
+  const attempts = new Map(), pending = new Map(), errors = new Map();
+  const loadSaved = identity => {
+    const row = db.prepare("SELECT payload, updated_at FROM v3_snapshots WHERE kind='timeline'").get();
+    try {
+      const value = row && JSON.parse(row.payload), savedAt = row && Date.parse(row.updated_at);
+      return value?.identity === identity && value.value && Number.isFinite(savedAt) ? { identity, value: value.value, at: savedAt } : undefined;
+    } catch { return undefined; } // 快照坏了就当没有，走现读
+  };
+  const current = identity => cached && cachedIdentity === identity ? { value: cached, at } : saved?.identity === identity ? saved : null;
+  const reader = async ({ refresh = false, stale = false } = {}) => {
     const settings = getSettings(db), identity = timelineIdentity(settings), sources = timelineSources(settings);
     if (cachedIdentity !== identity) { cached = undefined; at = -Infinity; }
-    if (pending) return pending;
+    if (!refresh && stale) {
+      if (!current(identity)) saved = loadSaved(identity);
+      const base = current(identity);
+      if (base) {
+        if (!pending.has(identity) && now() - Math.max(base.at, attempts.get(identity) ?? -Infinity) >= ttl) start(identity, sources).catch(() => {});
+        return base.value;
+      }
+    }
+    if (pending.has(identity)) return pending.get(identity);
     if (!refresh && cached && now() - at >= 0 && now() - at < ttl) return cached;
-    pending = (async () => {
+    return start(identity, sources);
+  };
+  reader.state = () => {
+    const identity = timelineIdentity(getSettings(db)), base = current(identity);
+    return { refreshing: pending.has(identity), fetchedAt: base ? new Date(base.at).toISOString() : null, error: errors.get(identity) ?? null };
+  };
+  return reader;
+  function start(identity, sources) {
+    attempts.set(identity, now());
+    const promise = (async () => {
       const attemptAt = now();
       try {
         const read = [];
@@ -284,9 +315,21 @@ export function createTimelineReader(db, { readSheets = readTimelineSheets, now 
         // 快照身份属于本次成功读取，不能借用最近一次（可能失败的）尝试身份。
         saveSnapshot(db, 'timeline', { identity, value: payload }, new Date(now()).toISOString());
         onSource({ identity, attemptAt, at: new Date(now()).toISOString() });
-        cached = payload; cachedIdentity = identity; at = now(); return payload;
-      } catch (error) { cached = undefined; at = -Infinity; onSource({ identity, attemptAt, error: error.status ? error.message : '时间线读取失败，请检查来源与访问权限' }); throw error; }
+        cached = payload; cachedIdentity = identity; at = now();
+        errors.delete(identity);
+        return payload;
+      } catch (error) {
+        // 只清这个来源自己的缓存：读取期间换了来源，新来源已装好的缓存和快照不能被旧来源的失败清掉。
+        if (cachedIdentity === identity) { cached = undefined; at = -Infinity; }
+        const message = error.status ? error.message : '时间线读取失败，请检查来源与访问权限';
+        errors.set(identity, message);
+        onSource({ identity, attemptAt, error: message }); throw error;
+      }
     })();
-    try { return await pending; } finally { pending = undefined; }
-  };
+    // 结束后清掉进行中标记；先于调用方的 await 登记，调用方拿到结果时 state() 已是「没在刷新」。
+    pending.set(identity, promise);
+    const clear = () => { if (pending.get(identity) === promise) pending.delete(identity); };
+    promise.then(clear, clear);
+    return promise;
+  }
 }

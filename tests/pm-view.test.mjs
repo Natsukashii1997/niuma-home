@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { upcomingMilestones, openTasks, timeline, dataAsOf, leafStatus, latestChecks, dayOf, eventText, sortMetrics, diffText, IMPORT_EVENT_PREFIX } from '../src/modules/pm/pm-view.js';
+import { upcomingMilestones, openTasks, timeline, dataAsOf, leafStatus, latestChecks, dayOf, eventText, sortMetrics, diffText, IMPORT_EVENT_PREFIX, syncNote } from '../src/modules/pm/pm-view.js';
 
 // 项目状态中心页面的纯计算：接下来的节点、推进记录筛选、数据截至、叶子状态（飞书为准 / 冲突）、每个指标最近一期对账。
 test('接下来：没达成、没取消的里程碑按计划日期排，没写日期的在后；任务只要待办和进行中', () => {
@@ -61,4 +61,10 @@ test('指标按编号的数字顺序排；对账差异显示成百分数', () =>
   assert.equal(diffText('-1.7212358139118e-7'), '>-0.01%');
   assert.equal(diffText('口径不同，不比'), '口径不同，不比');
   assert.equal(diffText(null), '—');
+});
+
+test('数据读进来的时间：有来源写飞书同步，没有写入库，按北京时间（#128）', () => {
+  assert.equal(syncNote({ lastSyncAt: '2026-11-30T16:21:27.627Z', created_at: '2026-11-30T13:21:27.561Z' }), '飞书同步 12.01');
+  assert.equal(syncNote({ lastSyncAt: null, created_at: '2026-11-30T13:21:27.561Z' }), '入库 11.30');
+  assert.equal(syncNote({}), '');
 });

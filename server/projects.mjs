@@ -131,43 +131,66 @@ export function projectView(source) {
 
 // 只缓存完整读取；失败不会退回旧来源或旧快照伪装成功。
 // staleWhileRevalidate：有旧结果（含服务重启前存下的快照）时先返回旧结果，过期的话后台再读一次；写入前的读取仍传 refresh 现读。
+// 单次调用传 stale: true（首页待办用，#128）：有旧结果先返回、过期的在后台读一次。服务重启前存下的快照只给 stale 调用看，
+// 放在单独的 saved 里、不进共享缓存，其他调用方（不传 stale）的读取完全不受影响（#128 审查 NMH128-P2-01）。
+// reader.state() 给出当前来源是否在后台刷新、给出去的旧结果是哪个时间读的、最近一次读取失败的原因（成功后清掉）。
+// 进行中的读取和失败记录按来源身份各记一份（Map），换来源后两边互不覆盖（#128 审查 NMH128-P1-03、P2-04）。
 export function createConfiguredReader(db, kind, config, read, { now = Date.now, ttl = 300_000, onSource, staleWhileRevalidate = false, withStatus = false } = {}) {
-  let cache, inflight, failed;
-  if (staleWhileRevalidate) {
+  let cache, saved;
+  const inflight = new Map(), failed = new Map(); // 身份 → 进行中的读取；身份 → { until, error }
+  const cooling = (identity, at) => at < (failed.get(identity)?.until ?? -Infinity);
+  const loadSaved = () => {
     const row = db.prepare('SELECT payload, updated_at FROM v3_snapshots WHERE kind=?').get(kind);
-    try { const saved = row && JSON.parse(row.payload); if (saved?.identity && saved.value) cache = { identity: saved.identity, at: Date.parse(row.updated_at) || 0, value: saved.value }; } catch { cache = undefined; }
-  }
-  return async ({ refresh = false } = {}) => {
+    try { const value = row && JSON.parse(row.payload); return value?.identity && value.value ? { identity: value.identity, at: Date.parse(row.updated_at) || 0, value: value.value } : undefined; } catch { return undefined; }
+  };
+  if (staleWhileRevalidate) cache = loadSaved();
+  const reader = async ({ refresh = false, stale = false } = {}) => {
     const cfg = config(), identity = fingerprint(cfg), at = now();
+    if (!refresh && stale && !staleWhileRevalidate) {
+      if (cache?.identity !== identity && saved?.identity !== identity) saved = loadSaved();
+      const base = cache?.identity === identity ? cache : saved?.identity === identity ? saved : null;
+      if (base) {
+        if (at - base.at >= ttl && !inflight.has(identity) && !cooling(identity, at)) start(cfg, identity, at).catch(() => {});
+        return structuredClone(base.value);
+      }
+    }
     if (!refresh && staleWhileRevalidate && cache?.identity === identity) {
-      if (at - cache.at >= ttl && inflight?.identity !== identity && !(failed?.identity === identity && at < failed.until)) start(cfg, identity, at).catch(() => {});
+      if (at - cache.at >= ttl && !inflight.has(identity) && !cooling(identity, at)) start(cfg, identity, at).catch(() => {});
       return result(cache.value, identity);
     }
-    if (!refresh && failed?.identity === identity && at < failed.until) throw failed.error;
+    if (!refresh && cooling(identity, at)) throw failed.get(identity).error;
     if (!refresh && cache?.identity === identity && at - cache.at < ttl) return result(cache.value, identity);
-    if (inflight?.identity === identity) return result(await inflight.promise, identity);
+    if (inflight.has(identity)) return result(await inflight.get(identity), identity);
     return result(await start(cfg, identity, at), identity);
   };
+  reader.state = () => {
+    const identity = fingerprint(config()), base = cache?.identity === identity ? cache : saved?.identity === identity ? saved : null;
+    return { refreshing: inflight.has(identity), fetchedAt: base ? new Date(base.at).toISOString() : null, error: failed.get(identity)?.error.message ?? null };
+  };
+  return reader;
   function result(value, identity) {
     if (!withStatus) return structuredClone(value);
-    return { ...structuredClone(value), stale: !!(cache?.identity === identity && (now() - cache.at >= ttl || failed?.identity === identity)), refreshing: inflight?.identity === identity,
-      sourceError: failed?.identity === identity ? failed.error.message : value.sourceError || '', fetchedAt: cache?.identity === identity ? new Date(cache.at).toISOString() : null };
+    return { ...structuredClone(value), stale: !!(cache?.identity === identity && (now() - cache.at >= ttl || failed.has(identity))), refreshing: inflight.has(identity),
+      sourceError: failed.get(identity)?.error.message ?? (value.sourceError || ''), fetchedAt: cache?.identity === identity ? new Date(cache.at).toISOString() : null };
   }
   function start(cfg, identity, at) {
     const promise = (async () => {
       try {
         const value = await read(cfg);
         if (identity !== fingerprint(config())) throw failure(409, '读取期间来源设置已变化，请重新读取');
-        cache = { identity, at: now(), value }; failed = null;
+        cache = { identity, at: now(), value }; failed.delete(identity);
         saveSnapshot(db, kind, { identity, value }, new Date(cache.at).toISOString());
         onSource?.({ identity: cfg.spaceId || identity, attemptAt: at, ...(value?.sourceError ? { error: value.sourceError } : { at: new Date(cache.at).toISOString() }) });
         return value;
       } catch (error) {
-        if (identity === fingerprint(config())) { failed = { identity, until: now() + 60_000, error }; onSource?.({ identity: cfg.spaceId || identity, attemptAt: at, error: error.message }); }
+        if (identity === fingerprint(config())) { failed.set(identity, { until: now() + 60_000, error }); onSource?.({ identity: cfg.spaceId || identity, attemptAt: at, error: error.message }); }
         throw error;
-      } finally { if (inflight?.identity === identity) inflight = null; }
+      }
     })();
-    inflight = { identity, promise };
+    // 结束后只清自己这一次：先于调用方的 await 登记，调用方拿到结果时 state() 已是「没在刷新」；同来源后来发起的读取不会被旧的清掉。
+    inflight.set(identity, promise);
+    const clear = () => { if (inflight.get(identity) === promise) inflight.delete(identity); };
+    promise.then(clear, clear);
     return promise;
   }
 }
@@ -207,6 +230,7 @@ export function createProjectService(db, { readSource = readProjectSource, now =
   });
   return {
     list: async options => [...(await read(options)), ...locals()].map(project => apply(project)),
+    state: () => read.state(),
     localList: ({ deleted = false } = {}) => ({ items: locals(deleted).map(p => ({ ...apply(p), ...(deleted && { deletion: deletionState(db, 'project', p.id) }) })) }),
     removePreview: (id, body) => deletions.preview(id, 'remove', body),
     removeConfirm: (id, body) => deletions.confirm(id, 'remove', body),

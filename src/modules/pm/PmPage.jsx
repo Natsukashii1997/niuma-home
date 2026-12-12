@@ -4,7 +4,7 @@ import { apiSend, useApi } from "../../api.js";
 import { href } from "../../router.js";
 import { Button, Card, Empty, Loadable, Modal, PageHeader, PhaseSteps, Segmented, StatStrip, Tabs, Tag } from "../../ui/components.jsx";
 import { WriteBox, useWriteFlow } from "../../ui/write-flow.jsx";
-import { activePhases, dataAsOf, dayOf, diffText, eventText, latestChecks, sortMetrics, leafStatus, openRisks, openTasks, timeline, undated, upcomingMilestones } from "./pm-view.js";
+import { activePhases, dataAsOf, syncNote, dayOf, diffText, eventText, latestChecks, sortMetrics, leafStatus, openRisks, openTasks, timeline, undated, upcomingMilestones } from "./pm-view.js";
 
 // 项目状态中心（#/pm，规划 docs/项目板块重构-行动规划-2026-11-29.md §7；常浩 2026-11-30 回「改，先出页面」：门 B 入库和门 C 只读主页并成一步）。
 // 两个公司项目（企微侧边栏、中台数据看板）的阶段、接下来的节点、待常浩决策、需求树或指标表、风险、推进记录；每条能点「出处」看证据。
@@ -118,7 +118,7 @@ function Overview({ p, events }) {
         { label: "待你决策", value: p.pendingDecisions.length, foot: p.pendingDecisions[0]?.question || "没有待决策的事", tone: p.pendingDecisions.length ? "signal" : undefined },
         { label: "未解除风险", value: openRisks(p.risks).length, foot: `高或阻塞 ${openRisks(p.risks).filter((r) => ["高", "阻塞"].includes(r.level)).length} 条` },
         { label: "待裁定冲突", value: conflicts, foot: conflicts ? "几处说法不一致，见推进记录「冲突」" : "没有冲突" },
-        { label: "数据截至", value: asOf ? asOf.slice(5).replace("-", ".") : "—", foot: `健康度：${p.health || "未定"}` },
+        { label: "数据截至", value: asOf ? asOf.slice(5).replace("-", ".") : "—", foot: [syncNote(p), `健康度：${p.health || "未定"}`].filter(Boolean).join(" · ") },
       ]} />
       {p.phases.length > 0 && <PhaseSteps items={p.phases.map((x) => ({ key: x.id, name: x.name, state: x.status === "已完成" ? "done" : x.status === "进行中" ? "cur" : "todo", note: [x.status, x.plan_end && `计划 ${x.plan_end.slice(5)}`].filter(Boolean).join(" · ") }))} />}
     </>

@@ -30,6 +30,13 @@ export function timeline(events = [], view = "log") {
   return [...dated, ...rest];
 }
 
+// 数据读进来的时间（#128）：有外部来源的写最后一次同步，没有的写入库时间。服务端还没有每日同步，
+// 不标出来就看不出这些数据停在哪天。beijingTime 返回北京时间「YYYY-MM-DD HH:mm」，取月日。
+export function syncNote(p) {
+  const at = beijingTime(p.lastSyncAt || p.created_at || "");
+  return at ? `${p.lastSyncAt ? "飞书同步" : "入库"} ${at.slice(5, 10).replace("-", ".")}` : ""; // 北京时间
+}
+
 // 数据截至：回填进来的历史事件里最晚的那天（系统记录、冲突、入库说明和没注日期的不算，它们的时间是入库时刻，不是业务发生的时间）。
 export function dataAsOf(events = []) {
   const days = events.filter((e) => !SYSTEM_EVENTS.has(e.type) && e.type !== "冲突" && !undated(e) && !String(e.summary || "").startsWith(IMPORT_EVENT_PREFIX)).map((e) => dayOf(e.occurred_at)).filter(Boolean).sort();

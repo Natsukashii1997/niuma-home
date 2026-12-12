@@ -9,6 +9,18 @@ const isDemo = (body) => Boolean(body) && (body.origin === "demo" || (Array.isAr
 // 读取共享（2026-10-23 审核第 4 条）：同一路径常被一个页面里的多个组件同时读（首页横条和卡片都读 codex-reset，月度促销页三处读 /api/plans）。
 // 进行中的请求共用一个 fetch；完成的结果 3 秒内复用；reload() 强制重读；apiSend 发出的任何写请求都让缓存失效，避免写后读到旧值。
 const RECENT_MS = 3000;
+
+// 页面打开计数（#128）：读接口时带上当前页面（路由前两段里的英文段，如 home、marketing/prices；编号、月份等不带），
+// 服务端据此按页面记打开时间（server/page-views.mjs）。页面在后台时不带，避免轮询把没在看的页面也算进去。
+export function pageHeader() {
+  if (typeof location === "undefined" || (typeof document !== "undefined" && document.visibilityState === "hidden")) return {};
+  const parts = location.hash.replace(/^#\/?/, "").split(/[/?]/).filter(Boolean);
+  const page = [];
+  for (const part of parts.slice(0, 2)) { if (!/^[a-z][a-z-]{0,31}$/.test(part)) break; page.push(part); }
+  return { "x-niuma-page": page.join("/") || "home" };
+}
+// 没有页面信息（后台标签、测试环境）时和原来一样只传路径。
+const readFetch = (path) => { const headers = pageHeader(); return Object.keys(headers).length ? fetch(path, { headers }) : fetch(path); };
 const inflight = new Map(), recent = new Map();
 export function invalidateReads() { recent.clear(); }
 export function readShared(path, force = false) {
@@ -17,7 +29,7 @@ export function readShared(path, force = false) {
     if (hit && Date.now() - hit.at < RECENT_MS) return hit.promise;
     if (inflight.has(path)) return inflight.get(path);
   }
-  const promise = fetch(path).then(async (r) => ({ ok: r.ok, status: r.status, demo: r.headers.get("x-workdesk-data-origin") === "demo", body: await r.json().catch(() => null) }));
+  const promise = readFetch(path).then(async (r) => ({ ok: r.ok, status: r.status, demo: r.headers.get("x-workdesk-data-origin") === "demo", body: await r.json().catch(() => null) }));
   inflight.set(path, promise);
   promise.then(() => recent.set(path, { at: Date.now(), promise }), () => {}).finally(() => { if (inflight.get(path) === promise) inflight.delete(path); });
   return promise;
@@ -69,7 +81,7 @@ export async function apiSend(method, path, body, options = {}) {
 
 // 回读用：和 useApi 同一口径；其他失败照常抛错。
 export async function apiRead(path) {
-  const r = await fetch(path);
+  const r = await readFetch(path);
   const body = await r.json().catch(() => null);
   if (r.ok || (r.status === 501 && r.headers.get("x-workdesk-data-origin") === "demo" && body)) return body;
   throw Object.assign(new Error(body?.error || `读取失败（${r.status}）`), { status: r.status, code: body?.code });
@@ -81,6 +93,7 @@ export function useFreshApi(path, { refreshPath = `${path}?refresh=1`, refreshMe
   const [request, setRequest] = useState({ tick: 0, force: false });
   const reload = useCallback(() => setRequest(r => ({ tick: r.tick + 1, force: true })), []);
   useEffect(() => {
+    if (!path) return undefined; // 不传路径就不读（状态栏只在用户页读待办）
     let active = true, timer;
     setState(s => ({ ...s, loading: !s.data, busy: true, error: undefined }));
     async function read(force) {

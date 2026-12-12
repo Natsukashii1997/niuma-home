@@ -100,6 +100,12 @@
 
 - 每日巡检：launchd 任务 `cn.niuma-home.health` 每天 08:30 跑 `scripts/health-check.sh`（不调用模型，不碰数据）：发布回读 7 项 + 数据库完整性 + 磁盘余量 + 每日数据库备份（`backups/work-desk-<日期>-daily.db`，写后回读，只留 7 份）+ 昨天有没有巡检记录（巡检自己停了也要有人知道）；结果追加到 `~/Library/Application Support/NiumaHome/evidence/health/<年-月>.log`，未通过才弹本机通知。在主工作区执行 `bash scripts/health-check.sh --install` / `--uninstall` 安装或卸载；任务借服务外壳 `NiumaHomeServer.app` 的 node 启动（[LESSONS](LESSONS.md) L-08）。
 
+## 页面打开计数（#128）
+
+- 记录：每个页面打开时，服务端在 `<数据目录>/logs/page-views.jsonl` 记一行 `{ at, page, headless? }`（同一页面 60 秒内只记一次；只有页面名和时间，没有内容和编号）。无头浏览器（发布冒烟、基线截图）标 `headless`。代码在 `server/page-views.mjs`，页面名由 `src/api.js` 的 `pageHeader` 给。
+- 汇总：`WORKDESK_DATA_DIR="$HOME/Library/Application Support/NiumaHome/data" node scripts/page-usage.mjs [--days 14] [--with-headless] [--json]`，按页面列打开天数、次数、最近一次（北京时间），没打开过的已知页面记 0。只读。
+- 用途：2026-12-12 体检时没有访问记录，只能从飞书调用日志倒推哪些页面有人用；跑满两周后拿这张表决定哪些模块收起（2026-12-26 前后看）。
+
 ## 每周整理
 
 - 每周整理：桌面应用定时任务「【每周五】牛马之家说明书整理提案」（`niuma-weekly-review`，每周五 18:00 后几分钟）读 LESSONS / AGENTS / CURRENT 与巡检日志，**只出提案、不改仓库**：提案写到 `~/Library/Application Support/NiumaHome/evidence/weekly-review/<日期>.md`，结尾用 git 指纹自证未改；同目录 `decisions.md` 记每条提案的采纳 / 否决 / 待定（编号 `W<日期>-<序号>`），整理只读它、不重复提已决定的。用户回复采纳哪几条，当时的会话按上面的规矩动手，并在 `decisions.md` 追加一行。应用关着时到点不跑，下次打开时补跑。提示词在 `~/.claude/scheduled-tasks/niuma-weekly-review/SKILL.md`。
