@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useApi } from "../../api.js";
+import { useApi, useFreshApi } from "../../api.js";
 import { href } from "../../router.js";
 import { Card, Loadable, Placeholder, SampleBadge, StatusMark } from "../../ui/components.jsx";
 import { AgentFace, FlipNumber, PixelIcon } from "../../ui/bitmap.jsx";
@@ -98,11 +98,11 @@ const TODO_TONE = { 审核: "warn", 价格: "risk" };
 const daysUntil = (due) => { const t = new Date(); const m = /^(?:(\d{4})-)?(\d{2})-(\d{2})$/.exec(due || ""); if (!m) return null; return Math.round((new Date(m[1] ? Number(m[1]) : t.getFullYear(), Number(m[2]) - 1, Number(m[3])) - new Date(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000); };
 
 function TodoCard() {
-  const state = useApi("/api/v3/home/todo");
+  const state = useFreshApi("/api/v3/home/todo"); // 先显示上次读到的，后台读完自动换新（#128）
   return (
     <Card className="col-4 todo-card" dither title={<><PixelIcon name="alert" /> 待我处理</>} extra={state.isSample ? <SampleBadge task={state.task} /> : null}>
       <Loadable state={state} name="待我处理">
-        {(items) => !items.length ? <p className="muted">没有待处理的事</p> : <TodoList items={items} />}
+        {({ items }) => !items.length ? <p className="muted">没有待处理的事</p> : <TodoList items={items} />}
       </Loadable>
     </Card>
   );

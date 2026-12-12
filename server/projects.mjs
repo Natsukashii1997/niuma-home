@@ -131,15 +131,20 @@ export function projectView(source) {
 
 // 只缓存完整读取；失败不会退回旧来源或旧快照伪装成功。
 // staleWhileRevalidate：有旧结果（含服务重启前存下的快照）时先返回旧结果，过期的话后台再读一次；写入前的读取仍传 refresh 现读。
+// 单次调用传 stale: true 也按这个办（首页待办用，#128）；其他调用方不传，仍按过期时间现读。reader.state() 给出是否在后台刷新、旧结果是哪个时间读的。
 export function createConfiguredReader(db, kind, config, read, { now = Date.now, ttl = 300_000, onSource, staleWhileRevalidate = false, withStatus = false } = {}) {
-  let cache, inflight, failed;
-  if (staleWhileRevalidate) {
+  let cache, inflight, failed, savedLoaded = false;
+  const loadSaved = () => {
+    savedLoaded = true;
+    if (cache) return;
     const row = db.prepare('SELECT payload, updated_at FROM v3_snapshots WHERE kind=?').get(kind);
     try { const saved = row && JSON.parse(row.payload); if (saved?.identity && saved.value) cache = { identity: saved.identity, at: Date.parse(row.updated_at) || 0, value: saved.value }; } catch { cache = undefined; }
-  }
-  return async ({ refresh = false } = {}) => {
+  };
+  if (staleWhileRevalidate) loadSaved();
+  const reader = async ({ refresh = false, stale = false } = {}) => {
     const cfg = config(), identity = fingerprint(cfg), at = now();
-    if (!refresh && staleWhileRevalidate && cache?.identity === identity) {
+    if (!refresh && stale && !savedLoaded) loadSaved();
+    if (!refresh && (staleWhileRevalidate || stale) && cache?.identity === identity) {
       if (at - cache.at >= ttl && inflight?.identity !== identity && !(failed?.identity === identity && at < failed.until)) start(cfg, identity, at).catch(() => {});
       return result(cache.value, identity);
     }
@@ -148,6 +153,11 @@ export function createConfiguredReader(db, kind, config, read, { now = Date.now,
     if (inflight?.identity === identity) return result(await inflight.promise, identity);
     return result(await start(cfg, identity, at), identity);
   };
+  reader.state = () => {
+    const identity = fingerprint(config());
+    return { refreshing: inflight?.identity === identity, fetchedAt: cache?.identity === identity ? new Date(cache.at).toISOString() : null };
+  };
+  return reader;
   function result(value, identity) {
     if (!withStatus) return structuredClone(value);
     return { ...structuredClone(value), stale: !!(cache?.identity === identity && (now() - cache.at >= ttl || failed?.identity === identity)), refreshing: inflight?.identity === identity,
@@ -207,6 +217,7 @@ export function createProjectService(db, { readSource = readProjectSource, now =
   });
   return {
     list: async options => [...(await read(options)), ...locals()].map(project => apply(project)),
+    state: () => read.state(),
     localList: ({ deleted = false } = {}) => ({ items: locals(deleted).map(p => ({ ...apply(p), ...(deleted && { deletion: deletionState(db, 'project', p.id) }) })) }),
     removePreview: (id, body) => deletions.preview(id, 'remove', body),
     removeConfirm: (id, body) => deletions.confirm(id, 'remove', body),

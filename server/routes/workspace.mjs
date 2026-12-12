@@ -85,7 +85,7 @@ export function workspaceRoutes(db, reportOptions, calendarOptions, v3Options = 
     route("POST", "/api/settings/:key/preview", respond(async (req, { params }) => settingsChanges.preview(params.key, await readJson(req)))),
     route("GET", "/api/v3/codex-reset", respond(() => codexReset())),
     route("GET", "/api/v3/codex-push", respond(() => codexPushStatus(db))),
-    route('GET', '/api/v3/home/todo', respond(() => todo())),
+    route('GET', '/api/v3/home/todo', respond((req, { url }) => todo({ refresh: url.searchParams.get('refresh') === '1' }))),
     route('GET', '/api/v3/business/revenue', respond((req, { url }) => revenue.get({ refresh: url.searchParams.get('refresh') === '1' }))),
     route('GET', '/api/v3/business/charts', respond((req, { url }) => businessCharts.get({ refresh: url.searchParams.get('refresh') === '1' }))),
     route("GET", "/api/calendar/today", async (req, res) => {

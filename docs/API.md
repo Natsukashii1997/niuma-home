@@ -476,7 +476,7 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 ## 2026-10-23 审核后接口调整
 
 - `GET /api/v3/voice`：来源未接通不再返回 503，改为 `200 { unavailable: true, code: "VOICE_…", error }`，页面据此显示模拟数据并标明；合格空榜仍是 `200 { empty: true, hot: [] }`；其余读取失败仍按状态码返回。
-- `GET /api/v3/home/todo`：每项 `{ kind, text, sub?, due, dueDate?, href, urgent? }`。`text` 是主行（节点名 / 方案名），`sub` 是次行小字（项目 · 负责人 · 到期，或 SKU 名）；原先拼在 `text` 里的项目名移到 `sub`。
+- `GET /api/v3/home/todo`：返回 `{ items, refreshing, fetchedAt }`（#128 起；原来直接返回数组）。时间线和项目推进有旧结果就先用旧结果、过期的在后台读飞书，`refreshing` 为真时页面隔 1.5 秒再读；`fetchedAt` 是两个来源里较旧的那次读取时间；`?refresh=1` 两个来源都现读。`items` 每项 `{ kind, text, sub?, due, dueDate?, href, urgent? }`。`text` 是主行（节点名 / 方案名），`sub` 是次行小字（项目 · 负责人 · 到期，或 SKU 名）；原先拼在 `text` 里的项目名移到 `sub`。
 - `GET /api/v3/mentor`：先回落库快照（`v3_snapshots.mentor`），超过 5 分钟后台重读飞书；`POST /api/v3/mentor/refresh` 仍现读。
 - `GET /api/reports`：解析结果落库（`v3_snapshots` 的 `reports:<文档 URL>`），服务重启后先回上次完整结果，再按 staleWhileRevalidate 刷新。
 

@@ -27,7 +27,7 @@ export function StatusBar({ page, onCommand }) {
     window.addEventListener("workdesk:kb-synced", update);
     return () => window.removeEventListener("workdesk:kb-synced", update);
   }, [page, state.reload]);
-  const todos = useApi(page === "user" ? "/api/v3/home/todo" : null).data; // 只有用户页才多读一次待办
+  const todos = useApi(page === "user" ? "/api/v3/home/todo" : null).data?.items; // 只有用户页才多读一次待办
   const [open, setOpen] = useState(false);
   const info = pageInfo(page, { data: state.data, error: state.error, todos });
   const sources = state.data ? allSources(state.data.sources) : [];

@@ -28,9 +28,19 @@ export function todoView({ timeline, projects, campaign, matrices, settings, per
   return items;
 }
 
+// 首页待办（#128）：时间线和项目推进有旧结果就先用旧结果（stale），过期的在后台读飞书，不让首页等 8 秒；
+// refreshing 为真时页面隔一会儿再读，换成新结果。refresh=true 两个来源都现读。
+// 到期天数始终按「现在」算，旧结果只会漏掉上次读取之后飞书上的改动。
 export function createTodoReader(db, { timeline, projects, now = Date.now }) {
-  return async () => {
-    const [tl, ps] = await Promise.all([timeline(), projects.list()]);
-    return todoView({ timeline: tl, projects: ps, campaign: getRecord(db, 'campaign', 'current'), matrices: availablePriceMatrices(db), settings: priceSettings(db), personal: listRecords(db, 'selftalk-todo') }, now());
+  return async ({ refresh = false } = {}) => {
+    const opts = refresh ? { refresh: true } : { stale: true };
+    const [tl, ps] = await Promise.all([timeline(opts), projects.list(opts)]);
+    const states = [timeline.state?.(), projects.state?.()].filter(Boolean);
+    const times = states.map(x => x.fetchedAt).filter(Boolean).sort();
+    return {
+      items: todoView({ timeline: tl, projects: ps, campaign: getRecord(db, 'campaign', 'current'), matrices: availablePriceMatrices(db), settings: priceSettings(db), personal: listRecords(db, 'selftalk-todo') }, now()),
+      refreshing: states.some(x => x.refreshing),
+      fetchedAt: times[0] || null, // 两个来源里较旧的那次读取时间
+    };
   };
 }

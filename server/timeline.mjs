@@ -214,6 +214,21 @@ export function parseAnnotatedCsv(data) {
 }
 
 const colName = number => { let value = ''; while (number) { number--; value = String.fromCharCode(65 + number % 26) + value; number = Math.floor(number / 26); } return value; };
+const SHEET_CONCURRENCY = 4;
+// 按 limit 路并发跑 fn，结果保持输入顺序；任何一个失败就整体失败（已发出的读取照常跑完，不再发新的）。
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0, failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try { out[i] = await fn(items[i], i); } catch (error) { failed = true; throw error; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 export async function readTimelineSheets({ run = execute, source = TIMELINE_SOURCE } = {}) {
   async function call(command, args) {
     let result;
@@ -231,17 +246,19 @@ export async function readTimelineSheets({ run = execute, source = TIMELINE_SOUR
     if (found.length !== 1) throw failure(502, `未能唯一定位${i + 1}月月历，未更新快照`);
     return found[0].sheet_name;
   });
-  const sheets = [];
-  for (const name of [...REGION_SHEETS, ...monthly]) {
+  // 先核对全部表都能唯一定位、尺寸正常，再读；16 张表最多同时读 4 张（原来一张接一张，约 6 秒，#128），结果按原顺序排。
+  const targets = [...REGION_SHEETS, ...monthly].map(name => {
     const found = info.sheets.filter(s => s.sheet_name === name && s.resource_type === 'sheet' && s.is_hidden === false);
     if (found.length !== 1) throw failure(502, `未能唯一定位地区表：${name}`);
     const s = found[0];
     if (!Number.isInteger(s.row_count) || !Number.isInteger(s.column_count) || s.row_count < 1 || s.row_count > 10000 || s.column_count < 1 || s.column_count > 200) throw failure(502, '时间线表格尺寸异常');
-    const range = `A1:${colName(s.column_count)}${s.row_count}`;
+    return { name, s, range: `A1:${colName(s.column_count)}${s.row_count}` };
+  });
+  const sheets = await mapLimit(targets, SHEET_CONCURRENCY, async ({ name, s, range }) => {
     const data = await call('+csv-get', ['--sheet-id', s.sheet_id, '--range', range, '--max-chars', '1000000']);
     if (data.actual_range !== range || data.revision !== info.revision || data.row_count !== s.row_count || data.col_count !== s.column_count) throw failure(502, '时间线读取期间发生变更或范围不完整，请重试');
-    sheets.push({ name, cols: data.col_indices, rows: parseAnnotatedCsv(data) });
-  }
+    return { name, cols: data.col_indices, rows: parseAnnotatedCsv(data) };
+  });
   const after = await call('+workbook-info', []);
   if (after.revision !== info.revision) throw failure(409, '时间线读取期间发生变更，请重新同步');
   return sheets;
@@ -265,14 +282,36 @@ export function mergeTimelines(parts) {
   return out;
 }
 
+// stale: true（首页待办用，#128）：有旧结果就先返回，含服务重启前存下的快照；过期了在后台读一次，
+// 同一个过期周期里只试一次（失败也不连着重试）。不传 stale 的调用方行为不变：过期就现读。reader.state() 给出是否在后台刷新、旧结果的读取时间。
 export function createTimelineReader(db, { readSheets = readTimelineSheets, now = Date.now, ttl = 600_000, onSource = () => {} } = {}) {
-  let cached, pending, at = -Infinity, cachedIdentity;
-  return async ({ refresh = false } = {}) => {
+  let cached, pending, at = -Infinity, cachedIdentity, attemptedAt = -Infinity;
+  const loadSaved = identity => {
+    const row = db.prepare("SELECT payload, updated_at FROM v3_snapshots WHERE kind='timeline'").get();
+    try {
+      const saved = row && JSON.parse(row.payload), savedAt = row && Date.parse(row.updated_at);
+      if (saved?.identity === identity && saved.value && Number.isFinite(savedAt)) { cached = saved.value; cachedIdentity = identity; at = savedAt; }
+    } catch { /* 快照坏了就当没有，走现读 */ }
+  };
+  const reader = async ({ refresh = false, stale = false } = {}) => {
     const settings = getSettings(db), identity = timelineIdentity(settings), sources = timelineSources(settings);
     if (cachedIdentity !== identity) { cached = undefined; at = -Infinity; }
+    if (!refresh && stale) {
+      if (!cached) loadSaved(identity);
+      if (cached) {
+        if (!pending && now() - Math.max(at, attemptedAt) >= ttl) start(identity, sources).catch(() => {});
+        return cached;
+      }
+    }
     if (pending) return pending;
     if (!refresh && cached && now() - at >= 0 && now() - at < ttl) return cached;
-    pending = (async () => {
+    return start(identity, sources);
+  };
+  reader.state = () => ({ refreshing: !!pending, fetchedAt: cached && Number.isFinite(at) ? new Date(at).toISOString() : null });
+  return reader;
+  function start(identity, sources) {
+    attemptedAt = now();
+    const promise = (async () => {
       const attemptAt = now();
       try {
         const read = [];
@@ -287,6 +326,10 @@ export function createTimelineReader(db, { readSheets = readTimelineSheets, now 
         cached = payload; cachedIdentity = identity; at = now(); return payload;
       } catch (error) { cached = undefined; at = -Infinity; onSource({ identity, attemptAt, error: error.status ? error.message : '时间线读取失败，请检查来源与访问权限' }); throw error; }
     })();
-    try { return await pending; } finally { pending = undefined; }
-  };
+    // 结束后清掉进行中标记；先于调用方的 await 登记，调用方拿到结果时 state() 已是「没在刷新」。
+    pending = promise;
+    const clear = () => { if (pending === promise) pending = undefined; };
+    promise.then(clear, clear);
+    return promise;
+  }
 }

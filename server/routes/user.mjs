@@ -9,6 +9,7 @@ export function createUserServices(db, options = {}) {
   const raw = createTimelineReader(db, options.timeline);
   // 页面、月度用户策略、首页待办看到的都是叠加了人工裁定的时间线；裁定本身对照原始快照。
   const timeline = async opts => withRulings(db, await raw(opts));
+  timeline.state = () => raw.state(); // 首页待办看时间线是否在后台刷新（#128）
   return { timeline, rulings: createRulingService(db, raw, options.rulings), userStrategy: createUserStrategyService(db, options.userStrategy), strategy: createStrategyService(db, { readTimeline: timeline, ...options.strategy }),
     timelineYears: createTimelineYearService(db, { ...(options.timeline?.readSheets && { readSheets: options.timeline.readSheets }), ...options.timelineYears, refresh: () => timeline({ refresh: true }) }) };
 }
