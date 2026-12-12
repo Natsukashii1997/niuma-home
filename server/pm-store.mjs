@@ -685,7 +685,9 @@ export function createPmStore(db, { now = Date.now, newId = prefix => `pm-${pref
     const p = must('project', id);
     // 每条带 assurance（对象本身证据的档位，§6.3：没有证据的「已确认」降为「待验证」），页面据此标「待验证」。
     const list = (type, order = 'created_at, id') => db.prepare(`SELECT * FROM ${typeOf(type).table} WHERE project_id=? ORDER BY ${order}`).all(id).map(r => ({ ...decodeRow(type, r), assurance: assurance(type, r.id) }));
-    return { ...p, phases: list('phase', 'seq, id'), milestones: list('milestone', 'plan_date, id'), requirements: requirementTree(id), tasks: list('task'),
+    // lastSyncAt：这个项目外部来源最后一次同步的时间，没有来源为 null；页面据此标「飞书同步 / 入库」日期（#128）。
+    const lastSyncAt = db.prepare('SELECT MAX(last_sync_at) AS at FROM pm_sources WHERE project_id=?').get(id)?.at ?? null;
+    return { ...p, lastSyncAt, phases: list('phase', 'seq, id'), milestones: list('milestone', 'plan_date, id'), requirements: requirementTree(id), tasks: list('task'),
       metrics: list('metric', 'code, id'), metricChecks: list('metric_check'),
       decisions: list('decision'), pendingDecisions: list('decision').filter(d => d.status === '待决策'), risks: list('risk') };
   }

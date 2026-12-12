@@ -6,6 +6,7 @@ import { checkOrigin, json, match, unmatched } from "./http.mjs";
 import { createCodexPush } from "./codex-push.mjs";
 import { appRoutes } from "./app-routes.mjs";
 import { internalVoiceFor } from "./internal-voice.mjs";
+import { createPageViewRecorder } from "./page-views.mjs";
 
 const port = Number(process.env.PORT || 5280);
 const dist = path.resolve("dist");
@@ -13,6 +14,7 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
 const db = openDb();
 // 全部接口在 app-routes.mjs 装配；没匹配上的请求由 http.mjs 的 unmatched 处理（/api/v3/* 回 501，其余 404）。
 const routes = appRoutes(db);
+const recordPageView = createPageViewRecorder(); // 页面打开计数（#128），只记页面名和时间
 // 猛鬼兽推送 Codex 重置：每 10 分钟看一眼开关，开着且满 4 小时才去检查；关着什么都不做。
 const codexPush = createCodexPush(db);
 const pushTick = () => codexPush.tick().catch((error) => console.error("Codex 推送检查失败", error));
@@ -43,6 +45,7 @@ createServer(async (req, res) => {
     // 跨站防护：所有接口先核对来源（见 http.mjs checkOrigin）；收藏接口与 ChatGPT 桥另放行带配对码的扩展。
     const rejected = checkOrigin(req, { allowExtension: url.pathname.startsWith("/api/v3/kb/collect") || url.pathname.startsWith("/api/v3/chatgpt-bridge/") });
     if (rejected) { req.resume(); return json(res, 403, { error: `请求来源校验未通过：${rejected}`, code: "ORIGIN_REJECTED" }); }
+    recordPageView(req);
     const found = match(routes, req.method, url.pathname);
     if (!found) return unmatched(req.method, url.pathname)(req, res);
     handling = true;
