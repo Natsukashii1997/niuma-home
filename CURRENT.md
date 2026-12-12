@@ -2,7 +2,19 @@
 
 当前阶段目标：「项目」板块重构第一批（门 A～D）：把企微侧边栏、中台数据看板两个项目收进牛马之家的项目状态中心，按 [规划](docs/项目板块重构-行动规划-2026-11-29.md) §7 逐门验收。（常浩 2026-11-29「审核通过后开始进行开发」，规划 2026-11-30 第 12 轮评审通过。）原阶段目标「月度用户策略批 1」（#24、#32）顺延。
 
-更新：2026-12-07。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
+更新：2026-12-12。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
+
+## 用量与性能体检 → 首页待办提速、页面打开计数、项目页标数据日期、暂停内部原声自动拉取（2026-12-12，Claude，常浩回「都按推荐」；PR #129 已合并 `c1c3910`；已发布 nm-20261212-142246-c1c3910 回读通过）
+
+- 时间：开工 `2026-12-12 12:47`（worktree 建立时间）。★ 来由：常浩要求从第一性原理审视系统、先出有证据的方案不改代码；只读体检发现真实使用面很窄（40 天飞书调用日志：首页和自言自语 29 天有人开，业务 / 知识库 / 日报等页的读取都和发布冒烟同一小时出现）、首页待办冷读 8.1 秒、内部原声 547MB 没有读者；他回「都按推荐」。
+- 改了哪些文件：`server/projects.mjs`、`server/timeline.mjs`（单次 stale 读法：快照单独放、不进共享缓存；进行中读取、失败原因按来源身份各记一份；state()）；`server/home-todo.mjs`、`server/routes/workspace.mjs`、`server/routes/user.mjs`（home/todo 返回 `{ items, refreshing, fetchedAt, refreshError }`）；`src/modules/home/HomePage.jsx`（卡片改 useFreshApi，标「正在更新 / 更新失败 · 显示 MM-DD HH:mm 的数据」）、`src/modules/statusbar/StatusBar.jsx`、`src/api.js`（useFreshApi 可不传路径；读接口带 `x-niuma-page`）；`server/page-views.mjs`、`server/index.mjs`、`scripts/page-usage.mjs`（页面打开计数与汇总）；`server/pm-store.mjs`、`src/modules/pm/*`（lastSyncAt、「飞书同步 11.30」）；`docs/API.md`、`docs/OPERATIONS.md`「页面打开计数」、`docs/LESSONS.md` L-24；测试 `tests/home-todo-stale.test.mjs`、`tests/page-views.test.mjs` 新增。
+- 测试：`npm test` 原样结果 `ℹ pass 1038` / `ℹ fail 0`（`b796dc0`）；`npm run check:style` 通过；`npm run smoke` 25 项 0 问题；`node scripts/ui-baseline.mjs compare` 和基线一致；合并后主干检查 success。★
+- 验证：正式库拷贝（隔离端口 5297～5299，关掉自动拉取）冷启动 home/todo 0.049 秒、约 6 秒后后台刷新完与现读逐条一致；去掉 lark-cli 时显示「更新失败 · 显示 12-10 18:54 的数据」、列表保留；状态栏在用户页随后台刷新重读 5 次后停；1440、1280 两个宽度。审查：ChatGPT 审查链 r1a268a931e50c 4 轮通过（返修 P1×3、P2×4，见 PR）；两处原有测试改动 Codex 复核通过。
+- 截图：`~/Library/Application Support/NiumaHome/evidence/首页待办提速-20261212/`（before / after 冒烟、返修提示两张、并发试验调用记录）；正式环境冒烟 `evidence/smoke-nm-20261212-142246-c1c3910/`。
+- 发布与回读：已交合并执行器合并 `c1c3910`；发布 `nm-20261212-142246-c1c3910`，自动回读 7 项通过、基线一致。线上：服务刚重启时 home/todo 第 1 次 0.056 秒（refreshing:true），第 5 次（约 6 秒）refreshing:false、无错误；`logs/page-views.jsonl` 已写入（验证请求标 headless，不计入统计）；`#/pm` 显示「飞书同步 11.30 · 健康度：未定」。回滚：`bash scripts/release-app.sh --use nm-20261207-161306-2fd368a`（页面计数日志留在数据目录，旧代码不读）。
+- 正式设置：`internal_voice_auto` 经接口「预览 → 确认」从 1 改成 0，回读库值 0、状态接口 auto:false；已拉的 106 万条消息不动，打开开关会补拉。
+- 与授权不一致之处、遗留问题、范围外发现：① 体检时我推荐「顺手把时间线 16 张表改 4 路并发读」，实测 12 次失败 2 次、原因未查清，已撤回（L-24）。② 首页第一次打开看到的是上次读到的待办，约 6 秒内自动换新。③ 体检里提的「审查按风险分档」（改 agent-kit 规则）没做，等常浩另议。④ 下一步（本主线）：2026-12-26 前后跑 `WORKDESK_DATA_DIR="$HOME/Library/Application Support/NiumaHome/data" node scripts/page-usage.mjs` 出用量表，拿真实打开天数找常浩定模块去留。已登记 DECIDED.md（两行）。
+- 本轮新坑：L-24。★
 
 ## #115、#118、#119 送审收口并合并（2026-12-07，Claude 主导、Codex 写返修，协调会话转达「开始收口」；已合并，常浩回「发布」后已发布 nm-20261207-161306-2fd368a 回读通过）
 
