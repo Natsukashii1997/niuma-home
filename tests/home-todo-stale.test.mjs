@@ -165,3 +165,37 @@ test('NMH128-P1-01：时间线后台刷新失败时记下原因，成功后清�
   assert.equal(reader.state().error, null);
   assert.equal((await todo()).refreshError, null);
 });
+
+test('NMH128-P1-02 / P2-02：A、B 同时在读，B 先失败、A 后失败，当前来源 B 的失败原因不被盖掉；切回 A 不重复发起 A 的读取', async t => {
+  const db = database(t); let at = Date.parse('2026-12-12T12:00:00+08:00');
+  const A = JSON.stringify({ ...TIMELINE_SOURCE, token: 'SourceA' }), B = JSON.stringify({ ...TIMELINE_SOURCE, token: 'SourceB' });
+  saveSetting(db, 'timeline_source', A);
+  await createTimelineReader(db, { now: () => at, readSheets: async () => sheets })();
+  const holdA = gate(), holdB = gate(), calls = [];
+  const reader = createTimelineReader(db, { now: () => at, readSheets: async ({ source }) => {
+    calls.push(source.token);
+    await (source.token === 'SourceA' ? holdA : holdB).promise;
+    throw Object.assign(new Error(`${source.token} 读取失败`), { status: 502 });
+  } });
+  at += 3_600_000;
+  await reader({ stale: true }); // A 后台读取开始
+  saveSnapshot(db, 'timeline', { identity: B, value: { marker: 'B', agenda: [], anomalies: [] } }, new Date(at - 1_200_000).toISOString());
+  saveSetting(db, 'timeline_source', B);
+  await reader({ stale: true }); // B 后台读取开始
+  assert.deepEqual(calls, ['SourceA', 'SourceB']);
+  holdB.open(); await turn(); await turn();
+  // B 已结束、A 还在读：切回 A 不应再发起一次 A
+  saveSetting(db, 'timeline_source', A);
+  assert.equal(reader.state().refreshing, true, 'A 仍在读');
+  const joined = reader(); // 不传 stale：加入 A 进行中的读取
+  joined.catch(() => {});
+  assert.deepEqual(calls, ['SourceA', 'SourceB'], 'A 不重复读取');
+  saveSetting(db, 'timeline_source', B);
+  holdA.open(); await assert.rejects(joined, /SourceA 读取失败/); await turn();
+  assert.equal(reader.state().error, 'SourceB 读取失败', 'A 后失败不盖掉 B 的失败原因');
+  assert.equal(reader.state().refreshing, false);
+  const todo = createTodoReader(db, { timeline: Object.assign(async opts => reader(opts), { state: reader.state }), projects: { list: async () => [], state: () => ({ refreshing: false, fetchedAt: null, error: null }) } });
+  assert.equal((await todo()).refreshError, '时间线：SourceB 读取失败');
+  saveSetting(db, 'timeline_source', A);
+  assert.equal(reader.state().error, 'SourceA 读取失败');
+});
