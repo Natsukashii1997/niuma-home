@@ -214,21 +214,6 @@ export function parseAnnotatedCsv(data) {
 }
 
 const colName = number => { let value = ''; while (number) { number--; value = String.fromCharCode(65 + number % 26) + value; number = Math.floor(number / 26); } return value; };
-const SHEET_CONCURRENCY = 4;
-// 按 limit 路并发跑 fn，结果保持输入顺序；任何一个失败就整体失败（已发出的读取照常跑完，不再发新的）。
-export async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length);
-  let next = 0, failed = false;
-  const worker = async () => {
-    while (!failed && next < items.length) {
-      const i = next++;
-      try { out[i] = await fn(items[i], i); } catch (error) { failed = true; throw error; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
-}
-
 export async function readTimelineSheets({ run = execute, source = TIMELINE_SOURCE } = {}) {
   async function call(command, args) {
     let result;
@@ -246,19 +231,18 @@ export async function readTimelineSheets({ run = execute, source = TIMELINE_SOUR
     if (found.length !== 1) throw failure(502, `未能唯一定位${i + 1}月月历，未更新快照`);
     return found[0].sheet_name;
   });
-  // 先核对全部表都能唯一定位、尺寸正常，再读；16 张表最多同时读 4 张（原来一张接一张，约 6 秒，#128），结果按原顺序排。
-  const targets = [...REGION_SHEETS, ...monthly].map(name => {
+  // 一张接一张读，不并发：#128 试过 4 路并发，12 次里有 2 次约 150 毫秒就失败（串行 1019 次只失败 1 次），见 LESSONS L-24。
+  const sheets = [];
+  for (const name of [...REGION_SHEETS, ...monthly]) {
     const found = info.sheets.filter(s => s.sheet_name === name && s.resource_type === 'sheet' && s.is_hidden === false);
     if (found.length !== 1) throw failure(502, `未能唯一定位地区表：${name}`);
     const s = found[0];
     if (!Number.isInteger(s.row_count) || !Number.isInteger(s.column_count) || s.row_count < 1 || s.row_count > 10000 || s.column_count < 1 || s.column_count > 200) throw failure(502, '时间线表格尺寸异常');
-    return { name, s, range: `A1:${colName(s.column_count)}${s.row_count}` };
-  });
-  const sheets = await mapLimit(targets, SHEET_CONCURRENCY, async ({ name, s, range }) => {
+    const range = `A1:${colName(s.column_count)}${s.row_count}`;
     const data = await call('+csv-get', ['--sheet-id', s.sheet_id, '--range', range, '--max-chars', '1000000']);
     if (data.actual_range !== range || data.revision !== info.revision || data.row_count !== s.row_count || data.col_count !== s.column_count) throw failure(502, '时间线读取期间发生变更或范围不完整，请重试');
-    return { name, cols: data.col_indices, rows: parseAnnotatedCsv(data) };
-  });
+    sheets.push({ name, cols: data.col_indices, rows: parseAnnotatedCsv(data) });
+  }
   const after = await call('+workbook-info', []);
   if (after.revision !== info.revision) throw failure(409, '时间线读取期间发生变更，请重新同步');
   return sheets;

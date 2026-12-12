@@ -7,7 +7,7 @@ import path from 'node:path';
 import { openDb, saveSetting } from '../server/db.mjs';
 import { createConfiguredReader } from '../server/projects.mjs';
 import { fingerprint } from '../server/local-records.mjs';
-import { TIMELINE_SOURCE, REGION_SHEETS, createTimelineReader, mapLimit } from '../server/timeline.mjs';
+import { TIMELINE_SOURCE, REGION_SHEETS, createTimelineReader } from '../server/timeline.mjs';
 import { createTodoReader } from '../server/home-todo.mjs';
 import { saveSnapshot } from '../server/v3-common.mjs';
 
@@ -77,16 +77,6 @@ test('时间线 stale：重启后先回快照、后台刷新；失败后同一�
   assert.equal(calls, 3);
   fail = false;
   assert.ok((await reader({ refresh: true })).agenda);
-});
-
-test('时间线表并发读：最多同时 limit 个，结果按原顺序；一个失败整体失败', async () => {
-  let running = 0, peak = 0;
-  const out = await mapLimit([5, 1, 4, 2, 3, 0], 2, async n => { running++; peak = Math.max(peak, running); await new Promise(r => setTimeout(r, n)); running--; return n * 10; });
-  assert.deepEqual(out, [50, 10, 40, 20, 30, 0]);
-  assert.equal(peak, 2);
-  let started = 0;
-  await assert.rejects(mapLimit([1, 2, 3, 4, 5], 2, async n => { started++; if (n === 1) throw new Error('坏表'); await new Promise(r => setTimeout(r, 5)); return n; }), /坏表/);
-  assert.ok(started < 5, '失败后不再发新的读取');
 });
 
 test('首页待办：传 stale 给两个来源，返回 items / refreshing / 较旧的读取时间；refresh 两个都现读', async t => {
