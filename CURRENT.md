@@ -2,7 +2,18 @@
 
 当前阶段目标：「项目」板块重构第一批（门 A～D）：把企微侧边栏、中台数据看板两个项目收进牛马之家的项目状态中心，按 [规划](docs/项目板块重构-行动规划-2026-11-29.md) §7 逐门验收。（常浩 2026-11-29「审核通过后开始进行开发」，规划 2026-11-30 第 12 轮评审通过。）原阶段目标「月度用户策略批 1」（#24、#32）顺延。
 
-更新：2026-12-12。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
+更新：2026-12-22。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
+
+## 落实两条每周提案：STYLE-GUIDE 北京时间函数约定、check-style 加 shell 变量规则（2026-11-21 做、2026-12-22 变基，Claude（Hermes 派单 D20261121-3），常浩 11-19 日报第 4 件回「按推荐」；PR #94 待审查与合并；未发布，无需发布）
+
+- 时间：开工 `2026-11-21 12:55`（派单到达时间，补记）；变基 `2026-12-22 14:59`（`date` 记录）。★ 来由：常浩采纳 W2026-10-23-12、W2026-10-30-2，派 Claude 照提案改并开 PR（#93）。
+- 改了哪些文件：`docs/STYLE-GUIDE.md`（§7 北京时间那条末尾补 `mentorReplyTime`、`briefSyncTime` 的约定，不合并代码）；`scripts/check-style.mjs`（RULES 加 `shellvar`，扫描范围加 `scripts/*.sh`）；`tests/style-rules.test.mjs`（shellvar 正反样本）；`docs/LESSONS.md`（新增 L-25 bash 3.2 变量名坑，即前置提案 W2026-10-30-1 的内容；原写 L-24，变基时主干已占用，顺延）；`scripts/verify-release.sh`、`scripts/build-mac-app.sh`、`scripts/move-data-dir.sh`（8 行 `$NAME` 后紧跟中文或全角标点的改成 `${NAME}`）；`AGENTS.md`（check-style 说明加「shell 变量写法」）。
+- 测试：变基后只跑相关文件：`node --test tests/style-rules.test.mjs tests/handoff-format.test.mjs` 原样结果 `ℹ pass 5` / `ℹ fail 0`；`node scripts/check-style.mjs` 输出「样式检查通过」；5 个 `scripts/*.sh` 都过 `bash -n`；`LANG=zh_CN.UTF-8 /bin/bash -uc` 复测：旧写法报 `NAME�: unbound variable` 退出 127，新写法正常退出 0。全量由推送钩子和 CI 跑，结果写在 PR 正文。★
+- 验证：只改文档、检查脚本和 shell 输出文字，没有起服务；11-21 那次的完整测试日志在 `~/Library/Application Support/NiumaHome/evidence/weekly-proposals-20261121/npm-test.log`（变基前的版本，不代表现在）。
+- 截图：无（无界面改动）。
+- 发布与回读：未发布（不需要；合并后脚本随下次发布生效）。
+- 与授权不一致之处、遗留问题、范围外发现：W2026-10-30-1 11-07 已采纳但一直没落地，本单补进 LESSONS 供 shellvar 规则引用；提案只列了 4 处，实际多出 move-data-dir.sh 4 行，一起改了。`scripts/hooks/` 下没有 `.sh` 文件，未纳入扫描。
+- 本轮新坑：L-25。★
 
 ## 用量与性能体检 → 首页待办提速、页面打开计数、项目页标数据日期、暂停内部原声自动拉取（2026-12-12，Claude，常浩回「都按推荐」；PR #129 已合并 `c1c3910`；已发布 nm-20261212-142246-c1c3910 回读通过）
 
