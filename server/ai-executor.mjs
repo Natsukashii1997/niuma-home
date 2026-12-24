@@ -1,4 +1,4 @@
-// AI 接入（全局规则 P-13）：执行方、功能清单、对外开放、数据对象的唯一出处；设置页、接口、AGENTS.md 都照这里写。
+// AI 接入（全局规则 P-13）：执行方、功能清单、对外开放、数据对象的唯一出处；设置页、接口、docs/AI接入.md 都照这里写。
 // 执行方只走本机 CLI（用本机登录的订阅），不读写任何密钥。切换在下一次调用生效；正在跑的调用按开始时的执行方跑完。
 import { spawn, execFile } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';

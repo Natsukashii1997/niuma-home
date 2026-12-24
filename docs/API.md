@@ -514,12 +514,12 @@ ID：日报来源及单文档模式沿用 T05 算法（无前缀）；周报来�
 
 ## AI 接入（2026-11-20，全局规则 P-13）
 
-出处是 `server/ai-executor.mjs`，和 AGENTS.md「AI 接入」一节、设置页一致。
+出处是 `server/ai-executor.mjs`，和 [AI接入.md](AI接入.md)、设置页一致。
 
 - `GET /api/v3/ai-access[?refresh=1]` → `{ defaultExecutor, saved: { ai_default_executor, ai_features }, checkedAt, executors, features, fixed, openings, dataObjects }`。只读；执行方可用状态只跑 `--version` 与登录状态，不调用模型，结果缓存一分钟，`refresh=1` 重新检查。
   - `executors[]`：`{ id, name, access, state: 可用|未安装|未登录|额度用尽|调用失败, stateAt?, version, login, model, fixed? }`；`chatgpt-web` 一行 `fixed: true`，只服务 Agent 页 ChatGPT 助手。
   - `features[]`：`{ id, name, where, read, write, executor, executorName, followsDefault, backup, backupName, access, last }`；`last` 是 `ai-calls.jsonl` 里这个功能最近一行（没有为 `null`）。
-  - `fixed[]`：不可切换的功能 `{ id, name, where, executor, access, read, write, only, reason }`；`openings[]`、`dataObjects[]` 见 AGENTS.md。
+  - `fixed[]`：不可切换的功能 `{ id, name, where, executor, access, read, write, only, reason }`；`openings[]`、`dataObjects[]` 见 [AI接入.md](AI接入.md)。
 - 设置键（经现有 `POST /api/settings/:key/preview` → `PUT /api/settings/:key` 预览确认回读）：
   - `ai_default_executor`：`codex`（默认）| `claude`。
   - `ai_features`：JSON 对象 `{ "<功能 id>": { executor: "default"|"codex"|"claude", backup: "none"|"codex"|"claude" } }`，功能 id 为 `mentor-draft`、`mentor-answer`、`selftalk-weekly`；备用方不能和执行方相同；全是默认的功能不落键。
