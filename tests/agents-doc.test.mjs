@@ -14,17 +14,17 @@ const read = file => readFileSync(file, 'utf8');
 const DOCS = ['AGENTS.md', 'GLOSSARY.md', 'docs/AI接入.md'];
 
 // 文档里指到的本仓库路径：链接，和反引号里以仓库顶层目录开头的路径。外部地址、绝对路径、通配和占位（<…>）不查；
-// docs/adr/ 写明了「用到时再建」，也不查。
+// docs/adr/ 写明了「用到时再建」，也不查；写着「agent-kit `docs/…`」的是别的仓库的路径，也不查；路径后面带的行号去掉再查。
 export function missingPaths(file, md, exists) {
   const found = [];
   for (const [, to] of md.matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)) if (!/^([a-z]+:|[/~])/.test(to)) found.push(join(dirname(file), to));
-  for (const [, to] of md.matchAll(/`((?:browser-extension|desktop|docs|fixtures|scripts|server|src|tests)\/[^`\s*<>{}]*)`/g)) found.push(to);
-  return [...new Set(found)].filter(to => to !== 'docs/adr/' && !exists(to)).sort();
+  for (const [, to] of md.matchAll(/(?<!agent-kit )`((?:browser-extension|desktop|docs|fixtures|scripts|server|src|tests)\/[^`\s*<>{}]*)`/g)) found.push(to);
+  return [...new Set(found.map(to => to.replace(/:\d+(?:-\d+)?$/, '')))].filter(to => to !== 'docs/adr/' && !exists(to)).sort();
 }
 
-// 写着「AGENTS.md「某节」」、但 AGENTS.md 里没有这个标题的
+// 写着「AGENTS.md「某节」」「AGENTS 的「某节」」这类、但 AGENTS.md 里没有这个标题的。前面带着路径或别的仓库名的（agent-kit AGENTS.md、~/x/AGENTS.md）说的不是这一份，不查
 const headings = agents => new Set(agents.split('\n').filter(l => /^#{2,3} /.test(l)).map(l => l.replace(/^#+ /, '')));
-export const danglingSections = (text, agents) => [...text.matchAll(/AGENTS\.md(?:\]\([^)]*\))?`?\s?「([^」]+)」/g)].map(m => m[1]).filter(name => !headings(agents).has(name));
+export const danglingSections = (text, agents) => [...text.matchAll(/(?<![\w/-]\s?)AGENTS(?:\.md)?(?:\]\([^)]*\))?`?\s?(?:的\s?)?「([^」]+)」/g)].map(m => m[1]).filter(name => !headings(agents).has(name));
 
 const twoWay = (what, inDoc, inCode) => [
   ...[...inCode].filter(x => !inDoc.has(x)).map(x => `${what}「${x}」代码里有，文档没写`),
@@ -51,15 +51,20 @@ export function aiGaps(md, { features, fixed, dataObjects, tools }) {
   ];
 }
 
-// 只许写在一个文件里的东西：建表改表在 server/db.mjs，飞书 App ID 和 open_id 在 server/lark-identity.mjs；列名不改、列不删，哪里都不许
+// 只许写在一个文件里的东西：建表改表在 server/db.mjs，飞书 App ID 和 open_id 在 server/lark-identity.mjs；列名不改、列不删，哪里都不许。整行注释不查。
+// 设置页要把现在用的 App ID 显示出来，可以写，但得是 server/lark-identity.mjs 里有的：换身份时漏改这一处会红
 const DDL = /\b(?:CREATE|ALTER)\s+(?:UNIQUE\s+|VIRTUAL\s+|TEMP(?:ORARY)?\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b/i;
-const COLUMN = /\b(?:DROP|RENAME)\s+COLUMN\b/i;
-const LARK_ID = /\b(?:cli_[0-9a-f]{16}|ou_[0-9a-f]{32})\b/;
-export const misplaced = sources => sources.flatMap(({ file, text }) => text.split('\n').flatMap((line, i) => [
-  file !== 'server/db.mjs' && DDL.test(line) && `${file}:${i + 1} 建表、改表只写在 server/db.mjs`,
-  COLUMN.test(line) && `${file}:${i + 1} 已有列不改名、不删`,
-  file !== 'server/lark-identity.mjs' && LARK_ID.test(line) && `${file}:${i + 1} 飞书身份只写在 server/lark-identity.mjs`,
-].filter(Boolean)));
+const COLUMN = /\b(?:DROP|RENAME)\s+COLUMN\b|\bALTER\s+TABLE\s+\S+\s+(?:DROP\b|RENAME\s+(?!\s|TO\b))/i;
+const LARK_ID = /\b(?:cli_[0-9a-f]{16}|ou_[0-9a-f]{32})\b/g;
+export function misplaced(sources) {
+  const defined = sources.find(s => s.file === 'server/lark-identity.mjs')?.text ?? '';
+  const allowed = (file, id) => file === 'server/lark-identity.mjs' || (file === 'src/modules/settings/SettingsPage.jsx' && defined.includes(id));
+  return sources.flatMap(({ file, text }) => text.split('\n').flatMap((line, i) => /^\s*(?:\/\/|\/?\*|#)/.test(line) ? [] : [
+    file !== 'server/db.mjs' && DDL.test(line) && `${file}:${i + 1} 建表、改表只写在 server/db.mjs`,
+    COLUMN.test(line) && `${file}:${i + 1} 已有列不改名、不删`,
+    (line.match(LARK_ID) ?? []).some(id => !allowed(file, id)) && `${file}:${i + 1} 飞书身份只写在 server/lark-identity.mjs，设置页显示的要和它一致`,
+  ].filter(Boolean)));
+}
 
 test('文档指到的仓库路径都存在', () => {
   for (const file of DOCS) assert.deepEqual(missingPaths(file, read(file), existsSync), [], file);
@@ -77,7 +82,7 @@ test('别处引用的 AGENTS.md 小节都在', () => {
 
 test('代码地图和 server/routes/、src/modules/ 一致', () => {
   const pages = readdirSync('src/modules', { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name);
-  assert.deepEqual(mapGaps(read('GLOSSARY.md'), readdirSync('server/routes'), pages), []);
+  assert.deepEqual(mapGaps(read('GLOSSARY.md'), readdirSync('server/routes').filter(f => f.endsWith('.mjs')), pages), []);
 });
 
 test('docs/AI接入.md 和代码里的功能、工具清单一致', () => {
@@ -87,8 +92,8 @@ test('docs/AI接入.md 和代码里的功能、工具清单一致', () => {
 });
 
 test('建表改表、飞书身份只写在规定的文件里', () => {
-  const files = ['server', 'scripts'].flatMap(dir => readdirSync(dir, { recursive: true }).map(f => join(dir, String(f)))).filter(f => /\.(mjs|js|sh)$/.test(f));
-  assert.ok(files.includes('server/db.mjs') && files.some(f => f.startsWith('server/routes/')), '没扫到该扫的文件');
+  const files = ['server', 'scripts', 'src'].flatMap(dir => readdirSync(dir, { recursive: true }).map(f => join(dir, String(f)))).filter(f => /\.(mjs|jsx?|sh)$/.test(f));
+  assert.ok(files.includes('server/db.mjs') && files.includes('src/modules/settings/SettingsPage.jsx') && files.some(f => f.startsWith('server/routes/')), '没扫到该扫的文件');
   assert.deepEqual(misplaced(files.map(file => ({ file, text: read(file) }))), []);
 });
 
@@ -114,8 +119,8 @@ test('授权和数据的边界还在', () => {
 });
 
 test('各项检查抓得到坏样本，好样本不误报', () => {
-  assert.deepEqual(missingPaths('docs/a.md', '[a](没有.md) [b](../AGENTS.md#x) [c](https://x.y/z.md) `scripts/没有.sh` `tests/*.test.mjs` `docs/adr/` `server/<名字>.mjs` `~/x/docs/y.md`', p => p === 'AGENTS.md'), ['docs/没有.md', 'scripts/没有.sh']);
-  assert.deepEqual(danglingSections('AGENTS.md「分工」、[AGENTS.md](../AGENTS.md)「结构」、`AGENTS.md`「规则」、AGENTS.md「标题」', '# 标题\n\n## 分工\n\n## 规则\n'), ['结构', '标题']);
+  assert.deepEqual(missingPaths('docs/a.md', '[a](没有.md) [b](../AGENTS.md#x) [c](https://x.y/z.md) `scripts/没有.sh` `server/在.mjs:12` agent-kit `docs/别处.md` `tests/*.test.mjs` `docs/adr/` `server/<名字>.mjs` `~/x/docs/y.md`', p => ['AGENTS.md', 'server/在.mjs'].includes(p)), ['docs/没有.md', 'scripts/没有.sh']);
+  assert.deepEqual(danglingSections('AGENTS.md「分工」、[AGENTS.md](../AGENTS.md)「结构」、`AGENTS.md`「规则」、AGENTS.md「标题」、agent-kit AGENTS.md「别家」、~/x/AGENTS.md「别处」、AGENTS.md 的「旧节」、AGENTS「旧小节」', '# 标题\n\n## 分工\n\n## 规则\n'), ['结构', '标题', '旧节', '旧小节']);
 
   const glossary = '\n## 二、地图\n\n下表的服务文件都在 `server/`。\n\n| 侧栏 | 页签 | 页面目录 | 路由文件 |\n|---|---|---|---|\n| 首页 | | `home/` | `routes/a.mjs`、`routes/b.mjs` |\n| 旧页 | | `old/` | 无 |\n\n## 三、机制\n\n`routes/c.mjs`\n';
   assert.deepEqual(mapGaps(glossary, ['a.mjs', 'c.mjs'], ['home', 'new']), ['路由文件「c.mjs」代码里有，文档没写', '路由文件「b.mjs」文档写了，代码里没有', '页面目录「new」代码里有，文档没写', '页面目录「old」文档写了，代码里没有']);
@@ -127,11 +132,16 @@ test('各项检查抓得到坏样本，好样本不误报', () => {
     '不可切换的功能「助手乙」代码里有，文档没写', '数据对象「提醒」代码里有，文档没写',
   ]);
 
-  const id = `cli_${'a1'.repeat(8)}`, person = `ou_${'b2'.repeat(16)}`;
+  const id = `cli_${'a1'.repeat(8)}`, oldId = `cli_${'c3'.repeat(8)}`, person = `ou_${'b2'.repeat(16)}`;
   assert.deepEqual(misplaced([
-    { file: 'server/db.mjs', text: 'CREATE TABLE x (a);\nALTER TABLE x ADD COLUMN b;\nALTER TABLE x RENAME COLUMN a TO c;' },
+    { file: 'server/db.mjs', text: 'CREATE TABLE x (a);\nALTER TABLE x ADD COLUMN b;\nALTER TABLE x RENAME COLUMN a TO c;\nALTER TABLE x DROP b;\nALTER TABLE x RENAME a TO c;\nALTER TABLE x RENAME TO y;' },
     { file: 'server/lark-identity.mjs', text: `const app = '${id}', me = '${person}';` },
     { file: 'server/routes/a.mjs', text: `db.exec('create unique index i on x(a)');\nconst app = '${id}';\nconst me = '${person}';` },
-    { file: 'scripts/a.mjs', text: "db.exec('DROP TABLE old');\n// 先新建 table 再说" },
-  ]), ['server/db.mjs:3 已有列不改名、不删', 'server/routes/a.mjs:1 建表、改表只写在 server/db.mjs', 'server/routes/a.mjs:2 飞书身份只写在 server/lark-identity.mjs', 'server/routes/a.mjs:3 飞书身份只写在 server/lark-identity.mjs']);
+    { file: 'scripts/a.mjs', text: `db.exec('DROP TABLE old');\n// 先 CREATE TABLE 再说，身份是 ${id}` },
+    { file: 'src/modules/settings/SettingsPage.jsx', text: `foot: '${id}'\nfoot: '${oldId}'` },
+    { file: 'src/a.jsx', text: `const app = '${id}';` },
+  ]), [
+    ...[3, 4, 5].map(n => `server/db.mjs:${n} 已有列不改名、不删`), 'server/routes/a.mjs:1 建表、改表只写在 server/db.mjs',
+    ...['server/routes/a.mjs:2', 'server/routes/a.mjs:3', 'src/modules/settings/SettingsPage.jsx:2', 'src/a.jsx:1'].map(at => `${at} 飞书身份只写在 server/lark-identity.mjs，设置页显示的要和它一致`),
+  ]);
 });

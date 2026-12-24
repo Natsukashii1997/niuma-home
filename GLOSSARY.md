@@ -52,7 +52,7 @@
 | 设置 | | `settings/` | `routes/workspace.mjs` | `v3-settings.mjs`、`ai-executor.mjs` | 表 `settings` |
 | 顶栏 | 自言自语 | `selftalk/` | `routes/selftalk.mjs` | `selftalk.mjs` | 快照 `selftalk`；`selftalk-*` |
 | 任何页面 | ⌘K 面板 | `command/` | 没有自己的接口，读 `/api/promos`、`/api/v3/timeline`、`/api/v3/kb/tree` | | 不存库 |
-| 任何页面 | 底部状态栏 | `statusbar/` | `routes/workspace.mjs`（`/api/v3/status`） | | 不存库 |
+| 任何页面 | 底部状态栏 | `statusbar/` | `routes/workspace.mjs`（`/api/v3/status`；用户页另读 `/api/v3/home/todo`） | `source-status.mjs` | 不存库 |
 
 没有页面的部分：
 
@@ -79,5 +79,5 @@
 | 公共组件与基础件 | `src/ui/components.jsx`、`src/ui/bitmap.jsx`、`src/constants.js` | 新页面先用现成的；`bitmap.jsx` 是位图风基础件和按帧动效，`constants.js` 放业务线、促销字段、月份和北京时间工具 |
 | 样式 | `src/styles.css`、`src/styles/`、`src/styles-layout.css` | 变量和基础样式 → 各页面样式（序号就是层叠顺序）→ 版式，写法见 `docs/STYLE-GUIDE.md` 第 6 节 |
 | 测试替身 | 各 `create…Service(db, options)` 的第二个参数 | 测试通过 `options` 换掉外部读取（假的 lark-cli、假时钟） |
-| 验收样例 | `fixtures/` | 飞书复制的方案原文、日历与日周报样例（来历见目录里的两份说明）；演示用的价格也在这里，`server/price.mjs` 运行时读，发布时一起打包 |
-| 脚本 | `scripts/` | 用途和用法写在每个文件开头；常用的在 `package.json` 的 `scripts` 里，发布和巡检的见 `docs/OPERATIONS.md` |
+| 验收样例 | `fixtures/` | 飞书复制的方案原文、日历与日周报样例（来历见目录里的两份说明）；两份价格也在这里，`server/price.mjs` 运行时读、发布时一起打包：`v3-provided-prices.json` 是用户给的真实价格，页面上没保存过价格时先用它；`v3-demo-price.json` 才是演示价 |
+| 脚本 | `scripts/` | 用途和用法大多写在文件开头；常用的在 `package.json` 的 `scripts` 里，发布和巡检的见 `docs/OPERATIONS.md` |

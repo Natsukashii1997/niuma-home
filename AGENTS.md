@@ -58,9 +58,9 @@ git config core.hooksPath scripts/hooks     # 装提交、推送前的必经检�
 
 ## AI 接入
 
-- 要模型产出的功能走本机 CLI（Codex 或 Claude，默认 Codex），在「设置 → AI 接入」切换，失败不自动换家；Agent 页两个助手固定、不可切换。外部智能体经 workdesk MCP 只能读和提交待确认稿（如 `my-skills` 的 `monthly-user-strategy`），确认与拒绝只在页面。
+- 要模型产出的功能走本机 CLI（Codex 或 Claude，默认 Codex），在「设置 → AI 接入」切换，没设备用方时失败不换家；Agent 页两个助手固定、不可切换。外部智能体经 workdesk MCP 只能读和提交待确认稿（如 `my-skills` 的 `monthly-user-strategy`），确认与拒绝只在页面。
 - 功能清单、不可用时怎么办、留痕、对外开放、数据对象和安全目标，见 [docs/AI接入.md](docs/AI接入.md)。
-- 改了 AI 功能，`server/ai-executor.mjs`（设置页和接口都读它）、`server/agent-tools.mjs` 和这份文档一起改，对不上测试会红。
+- 改了 AI 功能，`server/ai-executor.mjs`（设置页和接口都读它）、`server/agent-tools.mjs` 和这份文档一起改：功能名、工具名和默认执行方对不上测试会红，读什么、写到哪要自己核对。
 
 ## 发布
 

@@ -1,4 +1,4 @@
-// 一次性迁移：读取旧飞书多维表格（需本机 lark-cli 已登录），写入工作台数据库。可重复执行，按 月份+业务线+SKU 覆盖。
+// 一次性迁移（已执行过）：读取旧飞书多维表格（需本机 lark-cli 已登录），写入工作台数据库。可重复执行，没有预览，直接按 月份+业务线+SKU 覆盖。
 import { execFileSync } from "node:child_process";
 import { openDb, savePromo } from "../server/db.mjs";
 import { toPromo } from "../server/feishu-import.mjs";
