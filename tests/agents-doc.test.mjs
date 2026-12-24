@@ -1,30 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { AGENT_TOOLS } from '../server/agent-tools.mjs';
 import { AI_FEATURES, DATA_OBJECTS, DEFAULT_EXECUTOR, EXECUTORS, FIXED_FEATURES } from '../server/ai-executor.mjs';
 
 // AGENTS.md 只留机器查不了的（#134），目录树搬进 GLOSSARY.md，AI 明细搬进 docs/AI接入.md。这里守两类事：
-// 一是搬家之后不能坏的：指到的文件要存在；别处写「AGENTS.md「某节」」的，那一节要在；授权和数据的边界句不能在下次精简时丢掉。
+// 一是搬家之后不能坏的：仓库外按标题引用的小节要在；授权和数据的边界句不能在下次精简时丢掉。
 // 二是删掉的文字换成的检查：代码地图、AI 清单和代码对得上；建表改表、飞书身份只写在规定的那一个文件里。
-// 篇幅上限在 scripts/hooks.json 的 checkRules.budgets，由推送前的规则检查管。
+// 篇幅上限（scripts/hooks.json 的 checkRules.budgets）、文档指到的文件和小节在不在（docrefs，#136），由推送前的共用规则检查管。
 const read = file => readFileSync(file, 'utf8');
-const DOCS = ['AGENTS.md', 'GLOSSARY.md', 'docs/AI接入.md'];
-
-// 文档里指到的本仓库路径：链接，和反引号里以仓库顶层目录开头的路径。外部地址、绝对路径、通配和占位（<…>）不查；
-// docs/adr/ 写明了「用到时再建」，也不查；写着「agent-kit `docs/…`」的是别的仓库的路径，也不查；路径后面带的行号去掉再查。
-export function missingPaths(file, md, exists) {
-  const found = [];
-  for (const [, to] of md.matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)) if (!/^([a-z]+:|[/~])/.test(to)) found.push(join(dirname(file), to));
-  for (const [, to] of md.matchAll(/(?<!agent-kit )`((?:browser-extension|desktop|docs|fixtures|scripts|server|src|tests)\/[^`\s*<>{}]*)`/g)) found.push(to);
-  return [...new Set(found.map(to => to.replace(/:\d+(?:-\d+)?$/, '')))].filter(to => to !== 'docs/adr/' && !exists(to)).sort();
-}
-
-// 写着「AGENTS.md「某节」」「AGENTS 的「某节」」这类、但 AGENTS.md 里没有这个标题的。前面带着路径或别的仓库名的（agent-kit AGENTS.md、~/x/AGENTS.md）说的不是这一份，不查
-const headings = agents => new Set(agents.split('\n').filter(l => /^#{2,3} /.test(l)).map(l => l.replace(/^#+ /, '')));
-export const danglingSections = (text, agents) => [...text.matchAll(/(?<![\w/-]\s?)AGENTS(?:\.md)?(?:\]\([^)]*\))?`?\s?(?:的\s?)?「([^」]+)」/g)].map(m => m[1]).filter(name => !headings(agents).has(name));
 
 const twoWay = (what, inDoc, inCode) => [
   ...[...inCode].filter(x => !inDoc.has(x)).map(x => `${what}「${x}」代码里有，文档没写`),
@@ -66,18 +51,10 @@ export function misplaced(sources) {
   ].filter(Boolean)));
 }
 
-test('文档指到的仓库路径都存在', () => {
-  for (const file of DOCS) assert.deepEqual(missingPaths(file, read(file), existsSync), [], file);
-});
-
-test('别处引用的 AGENTS.md 小节都在', () => {
-  const agents = read('AGENTS.md');
-  // 仓库外按标题引用的：两个桌面定时任务（分工、交接格式）、matt-flow（Agent skills）、全局 AI 接入规范（AI 接入）
-  for (const name of ['分工', '交接格式', 'Agent skills', 'AI 接入']) assert.ok(headings(agents).has(name), `仓库外引用的「${name}」不在了`);
-  // 历史记录、带日期的方案和样式规则的坏样本保留当时的写法，不查
-  const files = execFileSync('git', ['ls-files', '-z', '*.md', '*.mjs', '*.js', '*.jsx', '*.json', '*.sh'], { encoding: 'utf8' }).split('\0')
-    .filter(f => f && existsSync(f) && !/^docs\/(history|tasks|handoff)\/|\d{4}-\d{2}-\d{2}\.md$|^CURRENT\.md$|^tests\/(agents-doc|style-rules)\.test\.mjs$/.test(f));
-  for (const file of files) assert.deepEqual(danglingSections(read(file), agents), [], file);
+test('仓库外按标题引用的 AGENTS.md 小节都在', () => {
+  // 两个桌面定时任务（分工、交接格式）、matt-flow（Agent skills）、全局 AI 接入规范（AI 接入）
+  const lines = read('AGENTS.md').split('\n');
+  for (const name of ['分工', '交接格式', 'Agent skills', 'AI 接入']) assert.ok(lines.includes(`## ${name}`), `仓库外引用的「${name}」不在了`);
 });
 
 test('代码地图和 server/routes/、src/modules/ 一致', () => {
@@ -119,9 +96,6 @@ test('授权和数据的边界还在', () => {
 });
 
 test('各项检查抓得到坏样本，好样本不误报', () => {
-  assert.deepEqual(missingPaths('docs/a.md', '[a](没有.md) [b](../AGENTS.md#x) [c](https://x.y/z.md) `scripts/没有.sh` `server/在.mjs:12` agent-kit `docs/别处.md` `tests/*.test.mjs` `docs/adr/` `server/<名字>.mjs` `~/x/docs/y.md`', p => ['AGENTS.md', 'server/在.mjs'].includes(p)), ['docs/没有.md', 'scripts/没有.sh']);
-  assert.deepEqual(danglingSections('AGENTS.md「分工」、[AGENTS.md](../AGENTS.md)「结构」、`AGENTS.md`「规则」、AGENTS.md「标题」、agent-kit AGENTS.md「别家」、~/x/AGENTS.md「别处」、AGENTS.md 的「旧节」、AGENTS「旧小节」', '# 标题\n\n## 分工\n\n## 规则\n'), ['结构', '标题', '旧节', '旧小节']);
-
   const glossary = '\n## 二、地图\n\n下表的服务文件都在 `server/`。\n\n| 侧栏 | 页签 | 页面目录 | 路由文件 |\n|---|---|---|---|\n| 首页 | | `home/` | `routes/a.mjs`、`routes/b.mjs` |\n| 旧页 | | `old/` | 无 |\n\n## 三、机制\n\n`routes/c.mjs`\n';
   assert.deepEqual(mapGaps(glossary, ['a.mjs', 'c.mjs'], ['home', 'new']), ['路由文件「c.mjs」代码里有，文档没写', '路由文件「b.mjs」文档写了，代码里没有', '页面目录「new」代码里有，文档没写', '页面目录「old」文档写了，代码里没有']);
 
