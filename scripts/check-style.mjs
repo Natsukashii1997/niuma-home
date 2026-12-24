@@ -6,10 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const RULES = {
-  motion: '动效只用 src/ui/bitmap.jsx 的按帧组件，不写 CSS transition / animation / @keyframes（AGENTS.md 规则、STYLE-GUIDE 动效）',
-  library: '不引入图标库、UI 框架、CSS-in-JS 或动画库，图标只用 PixelIcon（AGENTS.md 规则）',
-  deps: '依赖只许 react、react-dom、vite、@vitejs/plugin-react、@playwright/test（只给基线截图用）；要加依赖，先改 scripts/check-style.mjs 的 ALLOWED_DEPS，并在交接里说明理由（AGENTS.md 规则）',
-  listen: '只监听 127.0.0.1（AGENTS.md 规则）',
+  motion: '动效只用 src/ui/bitmap.jsx 的按帧组件，不写 CSS transition / animation / @keyframes（docs/STYLE-GUIDE.md 第 4 节）',
+  library: '不引入图标库、UI 框架、CSS-in-JS 或动画库，图标只用 PixelIcon（docs/STYLE-GUIDE.md 第 3 节）',
+  deps: '依赖只许 react、react-dom、vite、@vitejs/plugin-react、@playwright/test（只给基线截图用）；要加依赖，先改 scripts/check-style.mjs 的 ALLOWED_DEPS，并在交接里说明理由',
+  listen: '只监听 127.0.0.1（AGENTS.md「规则」）',
   time: '页面上的时间用 src/constants.js 的 beijingTime 按北京时间显示，不直接截取 ISO 字符串（LESSONS L-03）；截取的确实是北京时间字符串时，在行内注释写「北京时间」',
   shellvar: 'scripts/*.sh 里 $变量名 后面紧跟中文或全角标点时要写 ${NAME}，否则 macOS 自带的 bash 3.2 在 UTF-8 下会把它并进变量名，set -u 时直接报未定义变量退出（LESSONS L-25）',
   lessons: 'docs/LESSONS.md 每条坑都要有「- 升级：」一行，开头是〔结构〕〔机检〕〔体检〕〔文字〕〔提醒〕之一，后面写状态和去处，如「- 升级：〔提醒〕未升级。」「- 升级：〔机检〕已升级（2026-11-19）：scripts/check-style.mjs 的 lessons 规则」；层级怎么选见 docs/LESSONS.md「怎么升级」和全局 LESSONS「怎么升级」',

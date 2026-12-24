@@ -51,6 +51,8 @@
 | 飞书知识库 | | `kb/` | `routes/kb.mjs` | `knowledge-tree.mjs`、`kb-collect*.mjs` | 快照 `kb`；`kb-*` |
 | 设置 | | `settings/` | `routes/workspace.mjs` | `v3-settings.mjs`、`ai-executor.mjs` | 表 `settings` |
 | 顶栏 | 自言自语 | `selftalk/` | `routes/selftalk.mjs` | `selftalk.mjs` | 快照 `selftalk`；`selftalk-*` |
+| 任何页面 | ⌘K 面板 | `command/` | 没有自己的接口，读 `/api/promos`、`/api/v3/timeline`、`/api/v3/kb/tree` | | 不存库 |
+| 任何页面 | 底部状态栏 | `statusbar/` | `routes/workspace.mjs`（`/api/v3/status`） | | 不存库 |
 
 没有页面的部分：
 
@@ -68,8 +70,14 @@
 | 路由 | `server/http.mjs`、`server/app-routes.mjs` | `route(方法, 路径, 处理函数)`；按注册顺序取第一个匹配；没匹配上的 `/api/v3/*` 回 501，其余 404 |
 | 路由包装 | `server/http.mjs` 的 `respond`、`readBody`、`failure` | 返回值写成 200；`throw failure(状态码, 文案)` 原样回给页面 |
 | 通用存储 | `server/local-records.mjs` | `getRecord` / `putRecord` / `listRecords` 读写 `v3_documents`；`createLocalChanges` 是它上面的「预览 → 确认」 |
+| 表结构与专用表 | `server/db.mjs` | 全部表结构和专用表（`plans`、`promos`、`materials`、`assistants` 等）的查询；库文件 `<数据目录>/work-desk.db`，图片在 `<数据目录>/images/` |
 | 外部来源读取 | `server/projects.mjs` 的 `createConfiguredReader` | 读飞书等外部来源，成功结果存 `v3_snapshots`，重启后先用旧结果 |
 | 飞书访问 | `server/lark-identity.mjs` 的 `larkRun` | 一律经本机 `lark-cli`，每次调用记一行日志 |
 | AI 调用 | `server/ai-executor.mjs` | 执行方（Codex / Claude）可在设置里切换，每次调用留痕 |
 | 前端读写 | `src/api.js`、`src/ui/write-flow.jsx` | `useApi` 读；`useWriteFlow` + `WriteBox` 走「预览 → 确认 → 回读」 |
+| 页面登记与前端路由 | `src/App.jsx`、`src/router.js` | 侧栏页面登记在 `MODULES`，有地址不进侧栏的在 `HIDDEN`；`#/` 路由用 `useRoute()` / `href()` |
+| 公共组件与基础件 | `src/ui/components.jsx`、`src/ui/bitmap.jsx`、`src/constants.js` | 新页面先用现成的；`bitmap.jsx` 是位图风基础件和按帧动效，`constants.js` 放业务线、促销字段、月份和北京时间工具 |
+| 样式 | `src/styles.css`、`src/styles/`、`src/styles-layout.css` | 变量和基础样式 → 各页面样式（序号就是层叠顺序）→ 版式，写法见 `docs/STYLE-GUIDE.md` 第 6 节 |
 | 测试替身 | 各 `create…Service(db, options)` 的第二个参数 | 测试通过 `options` 换掉外部读取（假的 lark-cli、假时钟） |
+| 验收样例 | `fixtures/` | 飞书复制的方案原文、日历与日周报样例（来历见目录里的两份说明）；演示用的价格也在这里，`server/price.mjs` 运行时读，发布时一起打包 |
+| 脚本 | `scripts/` | 用途和用法写在每个文件开头；常用的在 `package.json` 的 `scripts` 里，发布和巡检的见 `docs/OPERATIONS.md` |

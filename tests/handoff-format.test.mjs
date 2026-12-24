@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 // CURRENT.md 顶部一节必须按 docs/templates/handoff.md 的骨架写：标题带日期，有「开工时刻」「测试」「本轮新坑」三行，
-// 新坑编号在 docs/LESSONS.md 里存在（AGENTS.md「交接格式」「报告与验收」）。
+// 新坑编号在 docs/LESSONS.md 里存在（AGENTS.md「交接格式」、docs/OPERATIONS.md「报告与验收」）。
 const topSection = text => text.split(/^(?=## )/m)[1] ?? '';
 export function checkHandoff(section, lessons) {
   const problems = [];

@@ -2,10 +2,12 @@
   "说明": [
     "推送前检查的实现在 agent-kit git-hooks/（写法见那里的 config.mjs），本仓库只写和默认值不同的地方。",
     "通用规则检查只开规则文件的篇幅上限和新规则准入两条（2026-12-12），别的不开：npm test 已含 npm run check:style（tests/style-rules.test.mjs，监听、时间显示、LESSONS 升级行等本项目的硬规则），用临时数据目录，不碰 data/。",
-    "全量 2026-11-20 实测 31 秒～1 分 23 秒（看机器负载），不到 3 分钟，照跑全量；CI 也跑同一条。"
+    "全量 2026-11-20 实测 31 秒～1 分 23 秒（看机器负载），不到 3 分钟，照跑全量；CI 也跑同一条。",
+    "budgets：AGENTS.md 2026-12-24 精简到约 7 KB（#134），上限比当时大一成左右；要加新规则先看能不能做成检查，再看能不能放进 docs/ 对应的一份。"
   ],
   "prePushTests": "npm test",
   "checkRules": {
-    "off": ["listen", "deps", "time", "origin", "optvar", "lessons", "bigchange", "desktop", "untested"]
+    "off": ["listen", "deps", "time", "origin", "optvar", "lessons", "bigchange", "desktop", "untested"],
+    "budgets": { "AGENTS.md": 7700 }
   }
 }
