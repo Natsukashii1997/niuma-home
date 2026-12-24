@@ -6,6 +6,19 @@
 
 更新：2026-12-23。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
 
+## AGENTS.md 从 17,662 字节精简到 7,073，AI 明细搬进 docs/AI接入.md（2026-12-24，Claude，常浩点开任务卡派的；PR #135 已合并 `80cfedf`、无需发布）
+
+- 时间：开工 `2026-12-24 22:19`（`date '+%F %H:%M'` 记录）。★ 来由：agent-kit#326 盘点后，常浩点开任务卡，要把 AGENTS.md 逐条分类精简（#134）。
+- 改了哪些文件：`AGENTS.md`（只留机器查不了的；「分工」五条一字没动）；`docs/AI接入.md`（新增，原「AI 接入」一节的明细）；`GLOSSARY.md`（补 8 行，顶替删掉的目录树；`fixtures/` 里用户给的真实价格和演示价分开写了）；`tests/agents-doc.test.mjs`（新增 7 条检查）；`docs/API.md`、`server/ai-executor.mjs`（第 1 行注释）、`scripts/check-style.mjs`（报错文案）、`tests/handoff-format.test.mjs`（注释）里的指路改准；`scripts/import-feishu.mjs`（开头写明已执行过、没有预览）；`scripts/hooks.json`（AGENTS.md 上限 7,700 字节）。页面、接口、数据、授权都没动。
+- 以后去哪找：AI 功能和工具的明细看 `docs/AI接入.md`；目录、页面和路由文件看 `GLOSSARY.md` 第二节。名字和代码对不上，测试会红；每个功能读什么、写到哪要自己核对。换飞书身份时，设置页显示的 App ID 没跟着换也会红。
+- 测试：`npm test` 原样结果 `ℹ pass 1045` / `ℹ fail 0`（推送前钩子和 CI 都跑过）。★
+- 验证：独立 Claude 只读审了一轮，结论通过（受审版本 `7dc3b83`，P0/P1 为 0）；它提的 P2/P3 补改在 `f620d59`，没有再送审，逐条写在 PR #135。
+- 截图：无（没有界面改动）。
+- 发布与回读：未发布（不需要，运行代码只改了一行注释）。主目录拉齐后核对常驻服务：`bash scripts/verify-release.sh` 输出「回读通过：nm-20261212-142246-c1c3910」，服务进程没换；`bash scripts/health-check.sh` 退出码 0，巡检记录「2026-12-24 22:52  通过」。
+- 主线和唯一下一步没有变，见下一节。
+- 遗留问题、范围外发现：无。
+- 本轮新坑：无。★
+
 ## 定位升级为「个人业务工作台」，Skill 并行开发开工准备（2026-12-23，Claude，本人「直接执行 00.md 中的工作」，登记方式本人回「一起提交」；只改文档，产品定义经 PR #133 合并，本节与登记直接提交 main；无需发布）
 
 - 时间：开工 `2026-12-23 12:13`。★ 来由：本人与 ChatGPT 重梳了定位和开发路径并认可，要求总控会话完成同频、开发路径落档和 Skill 并行开发的开工准备。
