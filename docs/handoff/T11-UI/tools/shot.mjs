@@ -1,13 +1,14 @@
-// 无头 Chrome 截图器（会话临时文件）：全新临时配置目录，只访问 127.0.0.1 隔离服务。
+// 无头浏览器截图器（会话临时文件）：全新临时配置目录，只访问 127.0.0.1 隔离服务。
 // 用法：node shot.mjs <steps.json>；steps: [{url, width, height, eval?, wait?, out?, full?}]
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { headlessShellPath } from "../../../../scripts/headless-shell.mjs";
 const steps = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const profile = mkdtempSync(path.join(process.env.SHOT_TMP || tmpdir(), "chrome-"));
 const port = 9333 + Math.floor(Math.random() * 500);
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--hide-scrollbars", "about:blank"], { stdio: "ignore" });
+const chrome = spawn(headlessShellPath(), ["--headless=new", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--hide-scrollbars", "about:blank"], { stdio: "ignore" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
 for (let i = 0; i < 50 && !target; i++) { await sleep(200); try { target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page"); } catch {} }

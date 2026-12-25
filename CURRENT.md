@@ -6,6 +6,18 @@
 
 更新：2026-12-23。工作区 main；进入顺序见 [HANDOFF.md](HANDOFF.md)，第一次接手先看 [GLOSSARY.md](GLOSSARY.md)。
 
+## 截图和冒烟脚本不再启动正式版 Chrome，改用 chrome-headless-shell（2026-12-25，Claude，常浩「把 niuma-home 那 4 个脚本也改了」；已提交、合并状态见 PR、无需发布）
+
+- 时间：开工 `2026-12-25 15:25`（`date '+%F %H:%M'` 记录）。★ 来由：后台用正式版 Chrome 截图，会让用户点 Chrome 时弹「已不能再打开」，本仓库 4 个脚本是同样写法（#138）。
+- 改了哪些文件：`scripts/headless-shell.mjs`（新：找 `chrome-headless-shell`，`NIUMA_CHROME` 可覆盖，找不到就报错）；`scripts/smoke-pages.mjs`、`scripts/make-extension-icons.mjs`、`docs/handoff/T11-UI/tools/shot.mjs`、`docs/handoff/T12/tools/shot.mjs`（改用它）；`tests/headless-shell.test.mjs`（新：查找规则，外加仓库脚本不写死正式版 Chrome）；`AGENTS.md`、`scripts/verify-release.sh`（各改一句说明）；`docs/LESSONS.md`（L-27）。
+- 测试：`npm test` 原样结果 `ℹ pass 1048` / `ℹ fail 0`（改前 1044 条）。★
+- 验证：4 个脚本各实跑一次，期间系统日志里 Google Chrome 的启动登记为 0；冒烟 25 项 0 项有问题（隔离服务、临时数据目录、假 lark-cli）；重新生成的 4 张插件图标和现有文件逐像素一致，图标文件没有改动。
+- 截图：`~/Library/Application Support/NiumaHome/evidence/138-headless-shell-20261225/`（不入库）。
+- 发布与回读：未发布（不需要，没有改运行代码）。
+- 主线和唯一下一步没有变，见下面「定位升级为「个人业务工作台」」一节。
+- 遗留问题、范围外发现：冒烟脚本用合成事件按 Esc，关不掉 ⌘K 面板，「自言自语抽屉」那张截图里面板一直盖在上面（2026-12-12 的截图也这样），这次没改。
+- 本轮新坑：L-27。★
+
 ## 文档指路检查改用 agent-kit 共用的一份，删掉自己写的（2026-12-25，Claude，常浩点开任务卡派的；已提交、合并状态见 PR、无需发布）
 
 - 时间：开工 `2026-12-25 00:33`（`date '+%F %H:%M'` 记录）。★ 来由：瘦身时三个仓库各写了一份「文档指到的文件和小节要在」，agent-kit#333 收成共用规则检查 `docrefs`，这里删掉重复的（#136）。

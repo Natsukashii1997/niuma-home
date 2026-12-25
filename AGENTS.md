@@ -31,7 +31,7 @@
 npm install && npm run build && npm start   # http://127.0.0.1:5280（开发目录直接起服务；正式环境见「发布」）
 npm run dev                                 # 开发页 http://127.0.0.1:5281，/api 转给 5280
 npm test                                    # 自动使用临时数据目录，不碰 data/
-npm run smoke                               # 页面冒烟，先 npm run build；隔离服务加本机 Chrome 只读打开全部路由
+npm run smoke                               # 页面冒烟，先 npm run build；隔离服务加 chrome-headless-shell 只读打开全部路由
 git config core.hooksPath scripts/hooks     # 装提交、推送前的必经检查（每个克隆、每台电脑各一次；不用 --no-verify 绕过）
 ```
 
