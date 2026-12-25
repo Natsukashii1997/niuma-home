@@ -245,3 +245,11 @@
 - 正确做法：先把 `~~…~~`、`<del>`、`<s>` 换成看得见的标记（如 `⟦划掉:…⟧`），再去其他标签；引用规则、价格、承诺这类内容前，先把原文里划掉的句子全部列出来过一遍。
 - 证据：`~/Library/Application Support/NiumaHome/evidence/定位重梳-20261223/测试备料/能力卡草稿-复查前备份.md` 与 `~/Library/Application Support/NiumaHome/inputs/` 里改后的草稿对比；issue #130。
 - 升级：〔提醒〕未升级。只发生一次；读飞书文档的项目都会碰到，再犯就提议提升到全局坑。
+
+## L-27 脚本用正式版 Chrome 跑无头截图，用户点 Chrome 时弹「已不能再打开」（2026-12-25）
+
+- 现象：用户点 Chrome，弹出「应用程序“Google Chrome”已不能再打开」，Chrome 没有打开。安装包和签名都正常。
+- 根因：后台用 `/Applications/Google Chrome.app` 加 `--headless=new` 截图，macOS 把这个实例登记成「Google Chrome」。它正要退出时用户点击，系统把打开请求发给它，报 `-600 procNotFound`。触发那次的是另一个工具的截图命令，本仓库 4 个脚本是同样写法。
+- 正确做法：无头浏览器一律用 `scripts/headless-shell.mjs` 找到的 `chrome-headless-shell`，它不会被登记成 Chrome；找不到就报错，不退回正式版 Chrome。
+- 证据：系统日志 2026-12-25 11:50:54 `CoreServicesUIAgent` 的 `-600`，对象是不到 1 秒前启动的后台 Chrome；issue #138。
+- 升级：〔机检〕已升级（2026-12-25）：`tests/headless-shell.test.mjs` 查仓库脚本里有没有写死正式版 Chrome 的路径。

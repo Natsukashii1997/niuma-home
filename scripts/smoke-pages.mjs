@@ -1,15 +1,16 @@
-// 页面冒烟（2026-10-23 审核第 17 条）：用本机 Chrome 无头模式逐个打开全部路由（含 ⌘K 面板、自言自语抽屉），
+// 页面冒烟（2026-10-23 审核第 17 条）：用 chrome-headless-shell 逐个打开全部路由（含 ⌘K 面板、自言自语抽屉），
 // 核对：没有 JS 异常和 console.error / console.warn、没有发出任何非 GET 请求、主区有内容；每页截图。
 // 用法：
 //   npm run smoke                                   先 npm run build；用临时数据目录起隔离服务（假 lark-cli，不连飞书），跑完关掉
 //   npm run smoke -- --base http://127.0.0.1:5280   只读打开一个已经在跑的服务（如正式 5280；脚本不点任何写操作）
 //   可选：--out <目录>（默认 ~/Library/Application Support/NiumaHome/evidence/smoke-<时间>/）、--width 1440、--strict（资源加载失败如 502 也算失败）
-// 不加依赖：Chrome 路径可用 NIUMA_CHROME 覆盖。退出码 0 = 全过，1 = 有问题。
+// 不启动正式版 Chrome，浏览器怎么找见 scripts/headless-shell.mjs（可用 NIUMA_CHROME 覆盖）。退出码 0 = 全过，1 = 有问题。
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer } from "node:net";
+import { headlessShellPath } from "./headless-shell.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : fallback; };
@@ -17,14 +18,14 @@ const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "").replac
 const out = resolve(opt("--out", join(homedir(), "Library/Application Support/NiumaHome/evidence", `smoke-${stamp}`)));
 const width = Number(opt("--width", 1440));
 const strict = args.includes("--strict");
-const chromePath = process.env.NIUMA_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const ROUTES = ["", "user/timeline", "user/timeline/country", "user/timeline/anomalies", "user/strategy", "user/playbook",
   "marketing/plans", "marketing/prices", "marketing/materials", "marketing/brief", "voice", "projects/board", "projects/campaign", "projects/overview", "pm",
   "mentor", "mentor/path", "brand", "business", "assistants", "reports", "kb", "settings"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((r) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)); }); });
 
-if (!existsSync(chromePath)) { console.error(`找不到 Chrome：${chromePath}（可用 NIUMA_CHROME 指定）`); process.exit(2); }
+let chromePath;
+try { chromePath = headlessShellPath(); } catch (error) { console.error(error.message); process.exit(2); }
 mkdirSync(out, { recursive: true });
 const cleanups = [];
 let base = opt("--base", "");
@@ -52,7 +53,7 @@ for (let k = 0; k < 50 && !ws; k++) {
   if (!ws) await sleep(200);
 }
 const cleanup = async () => { for (const f of cleanups) await f(); };
-if (!ws) { console.error("Chrome 没有起来"); await cleanup(); process.exit(2); }
+if (!ws) { console.error("无头浏览器没有起来"); await cleanup(); process.exit(2); }
 await new Promise((r) => ws.addEventListener("open", r));
 let id = 0; const wait = new Map();
 let errors = [], writes = [], resources = [];
