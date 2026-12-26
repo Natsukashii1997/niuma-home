@@ -98,7 +98,8 @@
 
 ## 每日巡检
 
-- 每日巡检：launchd 任务 `cn.niuma-home.health` 每天 08:30 跑 `scripts/health-check.sh`（不调用模型，不碰数据）：发布回读 7 项 + 数据库完整性 + 磁盘余量 + 每日数据库备份（`backups/work-desk-<日期>-daily.db`，写后回读，只留 7 份）+ 昨天有没有巡检记录（巡检自己停了也要有人知道）；结果追加到 `~/Library/Application Support/NiumaHome/evidence/health/<年-月>.log`，未通过才弹本机通知。在主工作区执行 `bash scripts/health-check.sh --install` / `--uninstall` 安装或卸载；任务借服务外壳 `NiumaHomeServer.app` 的 node 启动（[LESSONS](LESSONS.md) L-08）。
+- 每日巡检：launchd 任务 `cn.niuma-home.health` 每天 08:30 跑 `scripts/health-check.sh`（不调用模型，不碰数据）：发布回读 7 项 + 数据库完整性 + 磁盘余量 + 每日数据库备份（`backups/work-desk-<日期>-daily.db`，写后回读，只留 7 份）+ 昨天有没有巡检记录（巡检自己停了也要有人知道）；结果追加到 `~/Library/Application Support/NiumaHome/evidence/health/<年-月>.log`，未通过才弹本机通知。在主工作区执行 `bash scripts/health-check.sh --install` / `--uninstall` 安装或卸载；任务由系统自带的 `/usr/bin/env` 起服务外壳 `NiumaHomeServer.app` 里的 node（[LESSONS](LESSONS.md) L-08），所以系统设置「登录项与扩展」里这一项叫 `env`，不要关。
+- 升级 Node 后第一次发布完，在电脑前触发一次巡检：`launchctl kickstart gui/$(id -u)/cn.niuma-home.health`。外壳换了，系统可能重新问「牛马之家服务」能不能访问「文稿」，点允许；再看 `evidence/health/launchd.log` 末尾有没有新的一轮。
 
 ## 页面打开计数（#128）
 

@@ -87,6 +87,7 @@
 - 正确做法：launchd 任务要读仓库或 `data/` 的，借服务外壳 `NiumaHomeServer.app` 里的 node 启动（它已能读文稿，`release-app.sh` 也是这样跑服务的）；装好后一定用 `launchctl kickstart` 真实触发一次再看日志，不能只在终端里试。
 - 证据：`scripts/health-check.sh` 的 `--install`；`~/Library/Application Support/NiumaHome/evidence/每日巡检-20261023/`。
 - 升级：〔结构〕部分升级（2026-11-19 补层级词）：本项目的两个 launchd 任务都由脚本生成配置、借服务外壳 `NiumaHomeServer.app` 里的 node 启动：巡检由 `scripts/health-check.sh --install` 安装，服务由 `scripts/release-app.sh` 安装；不覆盖：以后新加的 launchd 任务。已提升为全局 G-05。原记录：已写进 `health-check.sh --install`。
+- 2026-12-26 补充（#140）：外壳改由系统自带的 `/usr/bin/env` 起。launchd 给它直接起的程序记一条启动规则，自签的外壳只能按哈希记，升级 Node 后发布一次就对不上，下一次启动会被系统结束（全局 G-56；按驿窗的情况推断，本项目还没升级过 Node）。用真 launchd 比过三种写法：直接起外壳的 node、由 env 起外壳的 node，都读得到「文稿」；由 env 起系统自带的 head，被拦。所以权限认的是最后跑起来的那个程序，不是 env。系统放行时核对的是外壳当前的哈希，升级 Node 后这项权限多半要重新点一次允许（推断），做法见 [OPERATIONS](OPERATIONS.md)「每日巡检」。证据：`~/Library/Application Support/NiumaHome/evidence/140-巡检启动写法-20261226/`。
 - 提升：已提升为全局 G-05（2026-10-24）。
 
 ## L-09 PlistBuddy 找不到文件时把提示打到标准输出（2026-10-23）

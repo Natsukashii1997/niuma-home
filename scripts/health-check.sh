@@ -20,7 +20,9 @@ KEEP_DAILY=7
 
 if [ "${1:-}" = "--install" ]; then
   # launchd 直接用 /bin/bash 读不了「文稿」里的脚本（macOS 隐私保护，退出码 126）；
-  # 借服务外壳 NiumaHomeServer.app 里的 node 来启动，沿用它的文件访问权限
+  # 借服务外壳 NiumaHomeServer.app 里的 node 来启动，沿用它的文件访问权限。
+  # 外壳由系统自带的 env 起，launchd 不直接起它（全局 G-56）：launchd 给它起的程序记一条启动规则，自签的只能按哈希记，
+  # 升级 Node 后发布一次就对不上，第一次启动会被系统结束。文稿权限认的是 env 换成的 node，不受影响（真 launchd 试过，#140）
   LAUNCHER="$BASE/NiumaHomeServer.app/Contents/MacOS/node"
   [ -x "$LAUNCHER" ] || { echo "找不到服务外壳 ${LAUNCHER}，先发布一次再安装" >&2; exit 1; }
   mkdir -p "$LOG_DIR" "$(dirname "$HEALTH_PLIST")"
@@ -32,6 +34,7 @@ if [ "${1:-}" = "--install" ]; then
   <key>Label</key><string>$HEALTH_LABEL</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/usr/bin/env</string>
     <string>$LAUNCHER</string>
     <string>-e</string>
     <string>process.exit(require("node:child_process").spawnSync("/bin/bash", [process.argv[1]], { stdio: "inherit" }).status ?? 1)</string>
@@ -50,6 +53,8 @@ if [ "${1:-}" = "--install" ]; then
 </plist>
 EOF
   launchctl bootout "gui/$(id -u)/$HEALTH_LABEL" 2>/dev/null || true
+  # 卸完才装回去：bootout 返回时可能还没卸完（全局 G-18）
+  for _ in $(seq 10); do launchctl print "gui/$(id -u)/$HEALTH_LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
   launchctl bootstrap "gui/$(id -u)" "$HEALTH_PLIST" && echo "已安装 ${HEALTH_LABEL}：每天 08:30 跑 $ROOT/scripts/health-check.sh"
   exit
 fi
