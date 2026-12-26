@@ -182,3 +182,28 @@ test('巡检「上一周」的日期表达式：一周七天每天算出的都�
     assert.equal(spawnSync('/usr/bin/sqlite3', [':memory:', sql], { encoding: 'utf8' }).stdout.trim(), `${monday}|${sunday}`, today);
   }
 });
+
+// 装任务看两件事：卸完了才装回去；照写出来的配置跑，跑得到巡检脚本。launchctl 是桩，不碰真实任务。
+test('--install：由系统自带的 env 起服务外壳里的 node，照配置跑得到巡检脚本；卸完才装回去', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdesk-health-install-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = (file, text, mode = 0o644) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text, { mode }); };
+  const script = path.join(root, 'repo/scripts/health-check.sh'), shell = path.join(root, 'base/NiumaHomeServer.app/Contents/MacOS/node');
+  put('repo/scripts/health-check.sh', fs.readFileSync(new URL('../scripts/health-check.sh', import.meta.url)));
+  fs.mkdirSync(path.dirname(shell), { recursive: true });
+  fs.symlinkSync(process.execPath, shell);
+  // 卸载要一会儿：bootout 之后头两次 print 还查得到任务
+  put('bin/launchctl', `#!/bin/sh\necho "$1" >> "${root}/calls.txt"\n[ "$1" != print ] || [ "$(grep -c print "${root}/calls.txt")" -le 2 ]\n`, 0o755);
+  const installed = spawnSync('/bin/bash', [script, '--install'], {
+    encoding: 'utf8', env: { ...process.env, HOME: path.join(root, 'home'), NIUMA_BASE: path.join(root, 'base'), PATH: `${path.join(root, 'bin')}:${process.env.PATH}` },
+  });
+  assert.equal(installed.status, 0, installed.stdout + installed.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(root, 'calls.txt'), 'utf8').trim().split('\n'), ['bootout', 'print', 'print', 'print', 'bootstrap']);
+
+  const plist = fs.readFileSync(path.join(root, 'home/Library/LaunchAgents/cn.niuma-home.health.plist'), 'utf8');
+  const args = [...plist.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map(m => m[1]);
+  assert.deepEqual(args.slice(0, 2), ['/usr/bin/env', shell], 'launchd 不直接起自签的外壳，否则升级 Node 后第一次启动会被系统结束（L-08、全局 G-56）');
+  put('repo/scripts/health-check.sh', 'echo 跑到了; exit 3\n');
+  const ran = spawnSync(args[0], args.slice(1), { encoding: 'utf8' });
+  assert.deepEqual([ran.stdout, ran.status], ['跑到了\n', 3], ran.stderr);
+});
